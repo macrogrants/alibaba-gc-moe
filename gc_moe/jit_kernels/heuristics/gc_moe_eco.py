@@ -34,6 +34,24 @@ def _f32(value):
     return unpack('f', pack('f', value))[0]
 
 
+def parse_block_m_table(table: str | None = None) -> tuple[tuple[float, int], ...]:
+    """Parse ``GC_MOE_BLOCK_M_TABLE`` into ``((float32 limit, block_m), ...)`` pairs."""
+    raw = os.environ.get('GC_MOE_BLOCK_M_TABLE', '') if table is None else table
+    raw = raw.strip()
+    if not raw:
+        return ()
+    entries = []
+    for item in raw.split(','):
+        if ':' not in item:
+            raise ValueError(f'invalid GC_MOE_BLOCK_M_TABLE entry: {item!r}')
+        limit_str, cand_str = item.split(':', 1)
+        cand = int(cand_str)
+        if cand not in BLOCK_M_CANDIDATES:
+            raise ValueError(f'block_m must be one of {BLOCK_M_CANDIDATES}')
+        entries.append((_f32(float(limit_str)), cand))
+    return tuple(entries)
+
+
 def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_topk: int) -> int:
     # The C++ selector rounds each arithmetic operation to float32.
     expected = _f32(_f32(_f32(_f32(num_tokens) * _f32(num_ranks))
@@ -66,12 +84,9 @@ def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_t
                 break
     # Measured per-GPU override, '<max expected tokens per slot>:<block M>,...' ascending; e.g. EP64 L20B
     # (EPLB512 sweep, 128-1024 tokens per rank): GC_MOE_BLOCK_M_TABLE=400:96,100000:192
-    table = os.environ.get('GC_MOE_BLOCK_M_TABLE')
-    if table:
-        for item in table.split(','):
-            limit, candidate = item.split(':')
-            if expected <= float(limit):
-                return int(candidate)
+    for limit, candidate in parse_block_m_table():
+        if expected <= limit:
+            return candidate
     return block_m
 
 
@@ -91,6 +106,7 @@ def get_block_m_for_gc_moe_eco(
     shared_block_m: int = 0,
     shared_single_wave: bool | None = None,
     compute_sms: int = 0,
+    logical_experts: int = 0,
 ) -> int:
     """Return the routed M tile, or the shared-expert M tile with ``shared=True``.
 
@@ -104,7 +120,9 @@ def get_block_m_for_gc_moe_eco(
         raise ValueError('invalid GC MoE block query')
     routed_bm = block_m or int(os.environ.get('GC_MOE_BLOCK_M', '0') or 0)
     if not routed_bm:
-        routed_bm = _get_routed_block_m(num_ranks, num_experts, num_tokens, num_topk)
+        eff_experts = (min(num_experts, logical_experts + 2 * num_ranks)
+                       if logical_experts > 0 else num_experts)
+        routed_bm = _get_routed_block_m(num_ranks, eff_experts, num_tokens, num_topk)
     if routed_bm not in BLOCK_M_CANDIDATES:
         raise ValueError(f'block_m must be one of {BLOCK_M_CANDIDATES}')
     if not shared or num_shared_experts <= 0:
@@ -214,14 +232,14 @@ class RoleConfig:
 
 def can_fuse_eco_plan(num_physical: int, num_ranks: int, num_logical: int,
                       dispatch_sms: int, dispatch_config: RoleConfig, *,
-                      local_rep: bool, use_pull_pipeline: bool) -> bool:
+                      local_rep: bool = True, use_pull_pipeline: bool = True) -> bool:
     """Check that planner scratch fits the dispatch staging it can safely reuse."""
     dispatch_warps = dispatch_config.routing_warps
     pull_warp_bytes = dispatch_config.pull_stages * dispatch_config.pull_bytes
-    if (dispatch_sms < 2 or dispatch_warps * 32 < ECO_UNIT_THREADS or
+    plan_warps = ECO_PLAN_WARPS if local_rep else ECO_UNIT_THREADS // 32
+    if (dispatch_sms < 2 or dispatch_warps < plan_warps or
             dispatch_warps * pull_warp_bytes < ECO_FUSED_PLAN_MIN_STAGING_BYTES):
         return False
-    plan_warps = ECO_PLAN_WARPS if local_rep else ECO_UNIT_THREADS // 32
     limit = get_fused_eco_plan_smem_limit(dispatch_warps, plan_warps, pull_warp_bytes,
                                          use_pull_pipeline=use_pull_pipeline)
     return get_eco_plan_smem_offsets(num_physical, num_ranks, num_logical)['size'] <= limit
@@ -280,11 +298,13 @@ def get_role_config(role: int, block_m: int, num_experts: int,
     if __import__('os').environ.get('GC_MOE_PULL_STAGES', '2') != '2':
         pull_stages = 1
 
+    min_pull_bytes = 65536 if (role == 1 and self_route and hidden < 1792) else 0
+
     def role_fixed(ps: int) -> int:
         # Actual SharedStorage uses the widened role1 pull region. Keep its byte
         # count distinct from the launch allocation retained by the reference.
         actual_dispatch = (1024 if role == 2 else align(num_experts * 4, 1024) +
-                           align(dispatch_warps * ps * pull_bytes, 1024))
+                           align(max(dispatch_warps * ps * pull_bytes, min_pull_bytes), 1024))
         actual_barriers = (dispatch_warps * ps + 4 + COMBINE_WARPS + 4) * 8
         return actual_dispatch + smem_cd + smem_amax + actual_barriers + 2 * 32 + 4
 
@@ -293,7 +313,7 @@ def get_role_config(role: int, block_m: int, num_experts: int,
             role, storage_bm, num_experts, pull_bytes, stages,
             store_m_l1=store1, store_m_l2=store2, dispatch_warps=dispatch_warps,
             block_n=BLOCK_N, block_k=BLOCK_K, sf_block_m=align(storage_bm, 128),
-            pull_stages=ps)
+            pull_stages=ps, min_pull_bytes=min_pull_bytes)
 
     fixed = role_fixed(pull_stages)
     if role != 1 and fixed + stages * stage > dynamic_smem:
@@ -302,16 +322,10 @@ def get_role_config(role: int, block_m: int, num_experts: int,
                FINALIZE_THREADS if role == 3 else 384)
     shared_layout = role_layout(pull_stages)
     if role == 1:
-        # The dispatch layout has no MMA planes; use its actual footprint (single-buffer the pull if
-        # the double-buffered region does not fit).
-        # ECO's role1 also allocates its per-logical-expert canonical-copy table after the layout
-        # (at most num_experts u32 entries, 16-byte aligned). Self-route additionally allocates
-        # its 64 u64 scan/meta barriers in the same tail; reserve both so the barriers cannot
-        # run past the dynamic shared-memory allocation when ECO and self-route combine.
         num_ranks_est = max(1, num_experts // max(local_experts, 1))
         disp_sms_est = int(os.environ.get('GC_MOE_DISPATCH_SMS', 8 if num_ranks_est <= 8 else 16))
         sr_waves = max(1, (num_ranks_est + disp_sms_est - 1) // disp_sms_est)
-        eco_table = (1 + sr_waves) * align(num_experts * 4, 16) + 16 + 64 * 8 + 512
+        eco_table = (2 * num_experts + 64) * 4 + sr_waves * align(num_experts * 4, 16) + 64 * 8 + 1024
         if shared_layout.field_end + eco_table > SMEM_CAPACITY and pull_stages == 2:
             pull_stages = 1
             fixed = role_fixed(1)

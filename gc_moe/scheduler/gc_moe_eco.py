@@ -17,18 +17,18 @@ from ..common.math import warp_inclusive_sum
 from ..layout.gc_moe_eco import (ECO_SIGNAL_OFFSETS, MAX_EXPERTS,
                                                SIGNAL_OFFSETS, XO_FLAG_OFF)
 from ..ptx.ld_st import (
+    atom_add_u32,
     ld_acquire_gpu_u32,
     ld_acquire_gpu_u64,
     ld_acquire_sys_u32,
     ld_acquire_sys_u64,
+    ld_global_nc_u32,
     ld_volatile_u32,
     ld_volatile_u64,
     nanosleep_u32,
+    st_async_cluster_u32x4,
     warp_light_wait_eq_u32,
     warp_wait_count_u64,
-    ld_acquire_sys_u64,
-    atom_add_u32,
-    st_async_cluster_u32x4,
 )
 from ..ptx.utils import (
     device_trap,
@@ -156,15 +156,28 @@ def publish_shared_phase(task_ptr: cute.Pointer, full_ptr: cute.Pointer,
 def locate_routed_pool_block(counts: cute.Tensor,
                              pool_block: Uint32, lane: Uint32,
                              local_experts: cutlass.Constexpr,
-                             block_m: cutlass.Constexpr):
+                             block_m: cutlass.Constexpr,
+                             eco: cutlass.Constexpr = False,
+                             fixed_mask_t: cute.Tensor = None,
+                             fixed_m_blocks: Uint32 = Uint32(0)):
     """Reference GCMoEScheduler::create_task from per-lane count registers."""
     expert = Uint32(0)
     m_block = Uint32(0)
     valid_m = Uint32(0)
     block_offset = Uint32(0)
+    want_fixed = Uint32(1)
+    if cutlass.const_expr(eco):
+        if pool_block >= fixed_m_blocks:
+            want_fixed = Uint32(0)
+            block_offset = fixed_m_blocks
     for wave in cutlass.range_constexpr((local_experts + 31) // 32):
         expert_idx = Uint32(wave * 32) + lane
-        received = counts[wave]
+        received = Uint32(0)
+        if cutlass.const_expr(eco):
+            if ((fixed_mask_t[wave] >> lane) & Uint32(1)) == want_fixed:
+                received = counts[wave]
+        else:
+            received = counts[wave]
         blocks = (received + Uint32(block_m - 1)) // Uint32(block_m)
         inclusive = warp_inclusive_sum(blocks, lane)
         lane_offset = block_offset + inclusive - blocks
@@ -206,12 +219,19 @@ def locate_push_pool_block(pair_word: Uint64, pool_block: Uint32,
 @cute.jit
 def cached_num_tokens(counts: cute.Tensor, expert: Int32,
                       lane: Uint32,
-                      local_experts: cutlass.Constexpr) -> Uint32:
+                      local_experts: cutlass.Constexpr,
+                      eco_filter: cutlass.Constexpr = False,
+                      fixed_mask_t: cute.Tensor = None,
+                      want_fixed: Uint32 = Uint32(1)) -> Uint32:
     """GCMoEScheduler::get_num_tokens from expert wave*32+lane registers."""
     selected = Uint32(0)
     for wave in cutlass.range_constexpr((local_experts + 31) // 32):
         if Uint32(expert) == Uint32(wave * 32) + lane:
-            selected = counts[wave]
+            if cutlass.const_expr(eco_filter):
+                if ((fixed_mask_t[wave] >> lane) & Uint32(1)) == want_fixed:
+                    selected = counts[wave]
+            else:
+                selected = counts[wave]
     return cute.arch.shuffle_sync(selected, Uint32(expert) % Uint32(32))
 
 
@@ -220,7 +240,10 @@ def advance_expert(counts: cute.Tensor, token_idx: Uint32,
                    current_expert: Int32, expert_start: Uint32,
                    expert_end: Uint32, pool_block_offset: Uint32,
                    lane: Uint32, local_experts: cutlass.Constexpr,
-                   block_m: cutlass.Constexpr):
+                   block_m: cutlass.Constexpr,
+                   eco_filter: cutlass.Constexpr = False,
+                   fixed_mask_t: cute.Tensor = None,
+                   want_fixed: Uint32 = Uint32(1)):
     """Advance the unpadded token interval and its padded pool prefix."""
     while token_idx >= expert_end and current_expert < Int32(local_experts):
         current_expert += Int32(1)
@@ -229,7 +252,8 @@ def advance_expert(counts: cute.Tensor, token_idx: Uint32,
                                   Uint32(block_m - 1)) // Uint32(block_m)
             expert_start = expert_end
             expert_end += cached_num_tokens(
-                counts, current_expert, lane, local_experts)
+                counts, current_expert, lane, local_experts,
+                eco_filter, fixed_mask_t, want_fixed)
     return current_expert, expert_start, expert_end, pool_block_offset
 
 
@@ -247,19 +271,20 @@ def eco_wait_plan(signals: cute.Pointer, epoch: Uint32, eco_base: cutlass.Conste
 
 @cute.jit
 def eco_load_replicas(signals: cute.Pointer, rank_idx: Uint32, epoch: Uint32,
-                      num_fixed: Uint32, expert_counts: cute.Tensor, lane: Int32,
+                      fixed_mask_t: cute.Tensor, expert_counts: cute.Tensor, lane: Int32,
                       local_experts: cutlass.Constexpr,
                       block_m: cutlass.Constexpr, eco_base: cutlass.Constexpr,
                       num_ranks: cutlass.Constexpr = 1,
                       block: Int32 = None,
                       light_wait: cutlass.Constexpr = False) -> Uint32:
-    """ECO: wait for this call's plan, cache the replica slots' quotas, return the routed M-block total"""
+    """ECO: wait for this call's plan, cache non-fixed slots' quotas, return the routed M-block total"""
     eco_wait_plan(signals, epoch, eco_base, light_wait)
     qbank = epoch & Uint32(1)
     lane_m_blocks = Uint32(0)
     for wave in cutlass.range_constexpr((local_experts + 31) // 32):
         slot_idx = Uint32(wave * 32 + lane)
-        if slot_idx >= num_fixed and slot_idx < Uint32(local_experts):
+        is_fix = ((fixed_mask_t[wave] >> Uint32(lane)) & Uint32(1)) != Uint32(0)
+        if (not is_fix) and slot_idx < Uint32(local_experts):
             expert_counts[wave] = ld_volatile_u32(
                 signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_quota']) // 4 +
                 qbank * Uint32(num_ranks * local_experts
@@ -289,7 +314,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                    signals: cute.Pointer = None,
                    rank_idx: Uint32 = None,
                    eco_base: cutlass.Constexpr = 0,
-                   eco_fixed_slots: Uint32 = None,
+                   eco_fixed_slots: Uint64 = None,
                    eco_light_wait: cutlass.Constexpr = False,
                    shared_dynamic: cutlass.Constexpr = False,
                    eco_gpu_acq: cutlass.Constexpr = False,
@@ -321,17 +346,27 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                 num_tokens, sh_bm, l2_clusters,
                 sh_sched_sms, hidden, intermediate * shared_experts)
     eco_epoch = Uint32(0)
-    eco_num_fixed = Uint32(0)
     eco_plan_loaded = Uint32(0)
+    eco_fixed_m_blocks = Uint32(0)
+    fixed_mask_t = cute.make_rmem_tensor(((local_experts + 31) // 32,), Uint32)
+    for wave in cutlass.range_constexpr((local_experts + 31) // 32):
+        fixed_mask_t[wave] = Uint32(0)
     if cutlass.const_expr(eco):
         eco_epoch = ld_volatile_u32(signals + SIGNAL_OFFSETS['recv_parity'] // 4)
-        eco_num_fixed = eco_fixed_slots
         for wave in cutlass.range_constexpr((local_experts + 31) // 32):
             slot_idx = Uint32(wave * 32 + lane)
+            if cutlass.const_expr(local_experts <= 64):
+                fixed_mask_t[wave] = Uint32(eco_fixed_slots >> Uint64(wave * 32))
+            else:
+                fm_ptr = cute.make_ptr(
+                    Uint32, eco_fixed_slots + Uint64(wave * 4), cute.AddressSpace.gmem)
+                fixed_mask_t[wave] = ld_global_nc_u32(fm_ptr)
+            is_fix = (((fixed_mask_t[wave] >> Uint32(lane)) & Uint32(1)) != Uint32(0)) and (
+                slot_idx < Uint32(local_experts))
             expert_counts[wave] = warp_wait_count_u64(
-                recv_ptr + slot_idx * Uint32(2), Uint32(1) if slot_idx < eco_num_fixed else Uint32(0),
+                recv_ptr + slot_idx * Uint32(2), Uint32(1) if is_fix else Uint32(0),
                 dispatch_sms * num_ranks)
-            if slot_idx < eco_num_fixed:
+            if is_fix:
                 if cutlass.const_expr(eco_gpu_acq):
                     expert_counts[wave] = Uint32(ld_acquire_gpu_u64(recv_ptr + slot_idx * Uint32(2)))
                 else:
@@ -351,6 +386,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         received = expert_counts[wave]
         lane_m_blocks += (received + Uint32(block_m - 1)) // Uint32(block_m)
     routed_m_blocks = cute.arch.warp_redux_sync(lane_m_blocks, 'add')
+    eco_fixed_m_blocks = routed_m_blocks
     num_clusters = compute_sms // 2
     first_l2_m_blocks = (num_clusters + l2_clusters - 1) // l2_clusters
     first_l2_warmup = (first_l2_m_blocks * l1_clusters + num_clusters - 1) // num_clusters
@@ -365,6 +401,10 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
             l1_warmup = Uint32(first_l2_warmup)
     l1_done = Uint32(0xffffffff)
     local_expert = Uint32(0)
+    m_block = Uint32(0)
+    valid_m = Uint32(0)
+    pool_block = Uint32(0)
+    n_cluster = Uint32(0)
     scheduling = True
     while scheduling:
         wait_task_slot(empty, iteration)
@@ -376,7 +416,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                 if cutlass.const_expr(eco):
                     if eco_plan_loaded == Uint32(0) and task_idx >= routed_m_blocks * l1_clusters:
                         routed_m_blocks = eco_load_replicas(
-                            signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, Int32(lane),
+                            signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
                             local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                         eco_plan_loaded = Uint32(1)
                 if task_idx >= routed_m_blocks * l1_clusters:
@@ -385,7 +425,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                     pool_block = task_idx // l1_clusters
                     n_cluster = task_idx % l1_clusters
                     local_expert, m_block, valid_m = locate_routed_pool_block(
-                        expert_counts, pool_block, Uint32(lane), local_experts, block_m)
+                        expert_counts, pool_block, Uint32(lane), local_experts, block_m,
+                        eco, fixed_mask_t, eco_fixed_m_blocks)
                     publish_iteration(task, full, iteration, Int32(lane),
                                       Uint32(GCBlockPhase.Linear1), local_expert,
                                       m_block, n_cluster, pool_block, valid_m,
@@ -397,15 +438,15 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                             if ld_volatile_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4) == \
                                     eco_epoch + Uint32(1):
                                 routed_m_blocks = eco_load_replicas(
-                                    signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, Int32(lane),
-                                    local_experts, block_m, eco_base, num_ranks, block)
+                                    signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
+                                    local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                                 eco_plan_loaded = Uint32(1)
             else:
                 task_idx = claim_task(l2_count_ptr, Int32(lane))
                 if cutlass.const_expr(eco):
                     if eco_plan_loaded == Uint32(0) and task_idx >= routed_m_blocks * l2_clusters:
                         routed_m_blocks = eco_load_replicas(
-                            signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, Int32(lane),
+                            signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
                             local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                         eco_plan_loaded = Uint32(1)
                 if task_idx >= routed_m_blocks * l2_clusters:
@@ -417,7 +458,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                     pool_block = task_idx // l2_clusters
                     n_cluster = task_idx % l2_clusters
                     local_expert, m_block, valid_m = locate_routed_pool_block(
-                        expert_counts, pool_block, Uint32(lane), local_experts, block_m)
+                        expert_counts, pool_block, Uint32(lane), local_experts, block_m,
+                        eco, fixed_mask_t, eco_fixed_m_blocks)
                     required_l1 = (pool_block + 1) * l1_clusters
                     while ld_volatile_u32(l1_count_ptr) < required_l1:
                         pass
@@ -432,8 +474,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                             if ld_volatile_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4) == \
                                     eco_epoch + Uint32(1):
                                 routed_m_blocks = eco_load_replicas(
-                                    signals, rank_idx, eco_epoch, eco_num_fixed, expert_counts, Int32(lane),
-                                    local_experts, block_m, eco_base, num_ranks, block)
+                                    signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
+                                    local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                                 eco_plan_loaded = Uint32(1)
     if cutlass.const_expr(shared_experts > 0):
         if not shared_l2_early:

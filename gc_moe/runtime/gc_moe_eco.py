@@ -158,18 +158,16 @@ class _KernelArgs:
     def pointer(self) -> int:
         return ctypes.addressof(self.pointers)
 
-    def signature(self, rank_tokens_bytes: int = 0) -> bytes:
+    def signature(self) -> bytes:
         return b"".join(
-            ctypes.string_at(ctypes.addressof(value),
-                             ctypes.sizeof(value) - (rank_tokens_bytes if index == 1 else 0))
-            for index, value in enumerate(self.values))
+            ctypes.string_at(ctypes.addressof(value), ctypes.sizeof(value))
+            for value in self.values)
 
 
-def _child_key(binaries: Sequence[RoleBinary], arguments: Sequence[_KernelArgs],
-               rank_tokens_bytes: int = 0) -> bytes:
+def _child_key(binaries: Sequence[RoleBinary], arguments: Sequence[_KernelArgs]) -> bytes:
     key = hashlib.sha256()
     for binary, role_args in zip(binaries, arguments):
-        signature = role_args.signature(rank_tokens_bytes if binary.role == 1 else 0)
+        signature = role_args.signature()
         key.update(len(signature).to_bytes(4, 'little'))
         key.update(signature)
         key.update(hashlib.sha256(binary.cubin).digest())
@@ -262,8 +260,6 @@ class _ChildGraph:
                 node = _ok(cu.cuGraphAddNode(self.graph, dependencies, edge_data,
                                              len(dependencies), params))
                 node_roles.append(binary.role)
-                if binary.role == 1:
-                    self.dispatch_node, self.dispatch_params = node, params
                 if binary.role == 4:
                     prio = cu.CUkernelNodeAttrValue()
                     prio.priority = -1
@@ -290,12 +286,6 @@ class _ChildGraph:
     def instantiate(self):
         if self.executable is None:
             self.executable = _ok(cu.cuGraphInstantiate(self.graph, 0))
-
-    def update_dispatch(self, arguments: _KernelArgs) -> None:
-        if self.arguments[0].signature() != arguments.signature():
-            self.dispatch_params.kernel.kernelParams = arguments.pointer
-            _ok(cu.cuGraphExecNodeSetParams(self.executable, self.dispatch_node, self.dispatch_params))
-            self.arguments = (arguments, *self.arguments[1:])
 
     def close(self):
         if self.executable is not None:
@@ -406,7 +396,7 @@ class GreenContextPair:
 
     @_runtime_locked
     def launch(self, binaries: Sequence[RoleBinary], arguments: Sequence,
-               stream: int | None = None, *, cache=None, rank_tokens_bytes: int = 0) -> None:
+               stream: int | None = None, *, cache=None) -> None:
         if _RUNTIME_STATE != 'open':
             raise RuntimeError(f"kernel runtime is {_RUNTIME_STATE}")
         if self._state != 'open':
@@ -431,43 +421,14 @@ class GreenContextPair:
         if cache is not None:
             cache.contexts.add(self)
         capturing = capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
-        transient = capturing and rank_tokens_bytes != 0
-        if transient:
-            # The parent clones the child graph and owns the captured rank vector.
-            graph = _ChildGraph(self, binaries, args, instantiate=False)
-        else:
-            key = _child_key(binaries, args, rank_tokens_bytes)
-            graphs = self.graphs.setdefault(cache, {})
-            graph = graphs.get(key)
-            if graph is None:
-                graph = _ChildGraph(self, binaries, args)
-                try:
-                    graphs[key] = graph
-                except Exception:
-                    try:
-                        graph.close()
-                    except Exception:
-                        self._failed_children.append(graph)
-                        self._state = 'failed'
-                        _pin_failed_pair(self)
-                        raise
-                    raise
-        try:
-            if capturing:
-                params = cu.CUgraphNodeParams()
-                params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
-                params.graph.graph = graph.graph
-                child = _ok(cu.cuGraphAddNode(parent, dependencies, edges, count, params))
-                _ok(cu.cuStreamUpdateCaptureDependencies(
-                    stream, [child], None, 1,
-                    cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
-            else:
-                graph.instantiate()
-                if rank_tokens_bytes:
-                    graph.update_dispatch(args[0])
-                _ok(cu.cuGraphLaunch(graph.executable, stream))
-        finally:
-            if transient:
+        key = _child_key(binaries, args)
+        graphs = self.graphs.setdefault(cache, {})
+        graph = graphs.get(key)
+        if graph is None:
+            graph = _ChildGraph(self, binaries, args)
+            try:
+                graphs[key] = graph
+            except Exception:
                 try:
                     graph.close()
                 except Exception:
@@ -475,6 +436,18 @@ class GreenContextPair:
                     self._state = 'failed'
                     _pin_failed_pair(self)
                     raise
+                raise
+        if capturing:
+            params = cu.CUgraphNodeParams()
+            params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
+            params.graph.graph = graph.graph
+            child = _ok(cu.cuGraphAddNode(parent, dependencies, edges, count, params))
+            _ok(cu.cuStreamUpdateCaptureDependencies(
+                stream, [child], None, 1,
+                cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
+        else:
+            graph.instantiate()
+            _ok(cu.cuGraphLaunch(graph.executable, stream))
 
     @_runtime_locked
     def release_cached_graphs(self, cache) -> None:

@@ -1,6 +1,7 @@
-"""CuTeDSL quota planner and standalone JIT entry point for online ECO.
+"""Compact `<16 KB` CuTeDSL online ECO planner (ECO_LEAN + Universal CSR-Bitmask).
 
-The independent plan role and fused Role 1 use the same device planner.
+Computes deterministic token quotas, canonical rank-major start offsets, and per-call
+dynamic rank-slice copy masks across all ranks (`R <= 64`, arbitrary `phy2log` orderings).
 """
 
 from __future__ import annotations
@@ -10,44 +11,44 @@ from functools import lru_cache
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint8, Uint16, Uint32, Uint64
-from cutlass._mlir.dialects import llvm
+from cutlass import Boolean, Float32, Int32, Int64, Uint8, Uint16, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_compact_tensor
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from ..layout.gc_moe_eco import (
-    ECO_COUNT_MASK,
     ECO_COUNT_TAG_SHIFT,
     ECO_FUSED_PLAN_MAX_SCRATCH_BYTES,
-    ECO_INDEX_WARPS,
     ECO_PLAN_WARPS,
+    align,
+    eco_count_pack3,
     eco_count_row_words,
     get_eco_plan_smem_offsets,
 )
 from ..ptx.ld_st import (
     atom_shared_add_u32,
-    atom_shared_min_u32,
     atom_shared_or_u32,
+    atom_shared_or_u64,
+    atom_shared_sub_u32,
     bar_warp_sync,
     ld_acquire_gpu_u64,
-    ld_acquire_sys_u64,
+    ld_global_cg_u32,
     ld_global_cg_u32x4,
     ld_global_u32,
     ld_global_u32x4,
-    ld_global_u64,
     ld_shared_u16,
-    ld_volatile_shared_s32,
-    ld_volatile_u32,
-    ld_volatile_u32x4,
-    ld_volatile_u64,
-    match_any_sync_mask_u32,
     nanosleep_u32,
     st_global_u32,
     st_release_gpu_u32,
     st_shared_u16,
-    st_volatile_shared_s32,
 )
-from ..ptx.utils import fence_gpu, ffsll_minus1, popcll_u64, sync_aligned, warp_first_set_bit
+from ..ptx.utils import (
+    ceil_f32_to_i32,
+    fence_gpu,
+    ffsll_minus1,
+    popcll_u64,
+    sqrt_rn_f32,
+    sync_aligned,
+    warp_first_set_bit,
+)
 from ..runtime.jit import CompilerIdentity, assemble_ptx, compile_kernel
 from .meta import validate_eco_geometry
 
@@ -55,48 +56,43 @@ from .meta import validate_eco_geometry
 ECO_PLAN_ROLE = 4
 LEAN_MAX_BLOCKS = 255
 
-# Rank-time weights (block wb, active slot wa; token weight = 1) per gc-moe block M
-ECO_TIME_WEIGHTS = {16: (249, 140), 32: (272, 117), 64: (260, 111), 96: (384, 82), 128: (293, 52)}
-
-
-def eco_unit_config(num_ranks: int, block_m: int) -> tuple:
-    """Return `(block_m, wb, wa)` cost weights for the ECO planner."""
-    wb, wa = ECO_TIME_WEIGHTS[min(ECO_TIME_WEIGHTS, key=lambda b: (abs(b - block_m), b))]
-    if num_ranks > 32:
-        wb, wa = 10, 12
-    return (block_m, wb, wa)
-
 
 def eco_plan_config(num_physical: int, num_ranks: int, num_logical: int,
-                    num_tokens: int, unit: tuple, *,
+                    capacity: int, block_m: int, *,
                     dispatch_sms: int,
                     off_epoch: int, off_reps_ready: int, off_plan_ready: int,
-                    off_quota: int, off_quota_start: int, off_routed_pool_blocks: int,
-                    off_recv_count_sum: int, off_eco_counts: int,
+                    off_quota: int, off_quota_start: int,
+                    off_eco_recv_counts: int, off_dyn_copymask: int,
+                    off_routed_pool_blocks: int, off_recv_count_sum: int,
+                    off_eco_counts: int,
                     fused: bool = False,
-                    local_rep: bool = False,
-                    lean_placement: bool = False) -> EcoPlanConfig:
-    """Build the planner configuration from the workspace offsets and live token count."""
-    bm, wb, wa = unit[:3]
+                    local_rep: bool = True,
+                    lean_placement: bool = False,
+                    auto_bm: bool = False,
+                    bm_table: tuple[tuple[float, int], ...] = (),
+                    emit_dyn_copymask: bool = True) -> EcoPlanConfig:
+    """Build the planner configuration from workspace offsets and static capacity."""
     return EcoPlanConfig(
         num_physical=num_physical, num_ranks=num_ranks, num_logical=num_logical,
-        num_tokens=num_tokens, off_epoch=off_epoch, off_reps_ready=off_reps_ready,
+        capacity=capacity, off_epoch=off_epoch, off_reps_ready=off_reps_ready,
         off_plan_ready=off_plan_ready, off_quota=off_quota,
         off_quota_start=off_quota_start,
+        off_eco_recv_counts=off_eco_recv_counts,
+        off_dyn_copymask=off_dyn_copymask,
         off_routed_pool_blocks=off_routed_pool_blocks,
         off_recv_count_sum=off_recv_count_sum, off_eco_counts=off_eco_counts,
         dispatch_sms=dispatch_sms,
-        block_m=bm, wb=wb, wa=wa, fused=fused,
+        block_m=block_m, fused=fused,
         local_rep=local_rep,
-        general_only=not lean_placement,
-        # Each token contributes at most one count per expert. Keep the
-        # runtime fallback if the worst-case count can overflow LEAN.
-        lean_only=(fused and lean_placement and num_ranks <= 32 and
-                   num_tokens * num_ranks <= LEAN_MAX_BLOCKS * bm))
+        lean_placement=lean_placement,
+        auto_bm=auto_bm,
+        bm_table=bm_table,
+        emit_dyn_copymask=emit_dyn_copymask,
+    )
 
 
 def eco_plan_cache_key(config: EcoPlanConfig) -> tuple:
-    """Binary-cache key covering the planner source (via compiler identity) and configuration."""
+    """Binary-cache key covering planner configuration without live token dependency."""
     return config.cache_key()
 
 
@@ -104,7 +100,6 @@ def eco_plan_cache_key(config: EcoPlanConfig) -> tuple:
 def _compile_eco_plan_cached(config: EcoPlanConfig, identity: CompilerIdentity,
                              target: str) -> bytes:
     kernel = EcoPlanKernel(config)
-    # Pointer-only ABI placeholders: shapes/strides never reach the kernel body.
     meta_view = make_fake_compact_tensor(Int32, (1,))
     buffer_view = make_fake_compact_tensor(Int32, (1,))
     peers_view = make_fake_compact_tensor(Int64, (1,))
@@ -120,30 +115,12 @@ def _compile_eco_plan_cached(config: EcoPlanConfig, identity: CompilerIdentity,
 
 def compile_eco_plan(config: EcoPlanConfig, identity: CompilerIdentity,
                      target: str) -> bytes:
-    """Compile one planner configuration to a cubin through cute.compile -> ptxas."""
+    """Compile standalone Role-4 planner to cubin through cute.compile -> ptxas."""
     return _compile_eco_plan_cached(config, identity, target)
-
-
-@dsl_user_op
-def fast_udiv_u32(numerator: Uint32, divisor: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Reference `__float2uint_rz((float(n) + 0.5f) * __frcp_rn(float(d)))`."""
-    value = llvm.inline_asm(
-        T.i32(), [numerator.ir_value(loc=loc, ip=ip),
-                  divisor.ir_value(loc=loc, ip=ip)],
-        '{ .reg .f32 nf, df, rf; '
-        'cvt.rn.f32.u32 nf, $1; '
-        'cvt.rn.f32.u32 df, $2; '
-        'rcp.rn.f32 rf, df; '
-        'add.rn.f32 nf, nf, 0f3F000000; '
-        'mul.rn.f32 nf, nf, rf; '
-        'cvt.rzi.u32.f32 $0, nf; }',
-        '=r,r,r', has_side_effects=False, asm_dialect=llvm.AsmDialect.AD_ATT)
-    return Uint32(value)
 
 
 @cute.jit
 def _ldu32(ptr: cute.Pointer, idx) -> Uint32:
-    """Shared/global load normalized to Uint32 (cute pointer loads come back signless)."""
     return Uint32(ptr[idx])
 
 
@@ -159,81 +136,99 @@ def _ldu64(ptr: cute.Pointer, idx) -> Uint64:
 
 @dataclass(frozen=True)
 class EcoPlanConfig:
-    """Constexpr configuration of one planner binary (former compile-time defines)."""
+    """Constexpr configuration for one compiled EcoPlanKernel."""
     num_physical: int
     num_ranks: int
     num_logical: int
-    num_tokens: int
+    capacity: int
     off_epoch: int
     off_reps_ready: int
     off_plan_ready: int
     off_quota: int
     off_quota_start: int
+    off_eco_recv_counts: int
+    off_dyn_copymask: int
     off_routed_pool_blocks: int
     off_recv_count_sum: int
     off_eco_counts: int
     dispatch_sms: int
     block_m: int
-    wb: int
-    wa: int
     fused: bool = False
-    local_rep: bool = False
-    general_only: bool = False
-    lean_only: bool = False
+    local_rep: bool = True
+    lean_placement: bool = False
+    auto_bm: bool = False
+    bm_table: tuple[tuple[float, int], ...] = ()
+    emit_dyn_copymask: bool = True
 
     def __post_init__(self) -> None:
-        (p, r, e) = (self.num_physical, self.num_ranks, self.num_logical)
+        p, r, e = self.num_physical, self.num_ranks, self.num_logical
         validate_eco_geometry(e, p, r)
-        smem = get_eco_plan_smem_offsets(p, r, e)
-        index_warps = 0 if self.local_rep else ECO_INDEX_WARPS
+        s = p // r
+        em_w = (s + 31) // 32
+        max_g = max(0, p - e)
+        max_k = min(max_g, e) if max_g > 0 else 1
+        max_u = min(2 * max_g, p) if max_g > 0 else 1
+        check_lean_counts = self.capacity * r > LEAN_MAX_BLOCKS * (16 if self.auto_bm else self.block_m)
+        lean_only = self.lean_placement and not check_lean_counts
+        smem = get_eco_plan_smem_offsets(p, r, e, lean_only=lean_only)
+        pack3 = eco_count_pack3(self.capacity)
+        cnt_row_words = eco_count_row_words(e, self.capacity)
+
+        cm_words = e if r <= 32 else 2 * e
+        off_canon_pk16 = 16
+        off_phy2log = off_canon_pk16 + e // 2
+        off_num_fixed = off_phy2log + p
+        off_fixed_mask = off_num_fixed + r
+        off_rank_rep = off_fixed_mask + r * em_w
+        off_copymask = off_rank_rep + r + p
+        off_lean = align(off_copymask + cm_words, 4)
+        lean_words = 128 if r <= 32 else 224
+
         set_ = object.__setattr__
         set_(self, 'ps', p)
         set_(self, 'rs', r)
         set_(self, 'es', e)
-        set_(self, 's', p // r)
+        set_(self, 's', s)
         set_(self, 'plan_warps', ECO_PLAN_WARPS)
         set_(self, 'plan_threads', ECO_PLAN_WARPS * 32)
-        set_(self, 'index_warps', index_warps)
-        set_(self, 'first_index_warp', ECO_PLAN_WARPS)
-        set_(self, 'helpers', 480)
-        set_(self, 'threads', (ECO_PLAN_WARPS + index_warps) * 32)
-        set_(self, 'max_g', p - e)
-        set_(self, 'max_pairs', 2048)
-        set_(self, 'max_u', 2 * p)
-        set_(self, 'r_lane', r if r >= 32 else 32)
-        set_(self, 'em_w', (p // r + 31) // 32)
+        set_(self, 'helpers', (ECO_PLAN_WARPS - 1) * 32)
+        set_(self, 'threads', ECO_PLAN_WARPS * 32)
+        set_(self, 'em_w', em_w)
         set_(self, 'em_len', smem['em_len'])
-        set_(self, 'hyd_refine', 8)
-        set_(self, 'hyd_aug', 64)
-        set_(self, 'hyd_depth', 8)
-        set_(self, 'hyd_cf', 8)
-        set_(self, 'hyd_graph_bfs', r <= 32 and 2048 >= 2 * p + r * r)
-        set_(self, 'lean_capable', r <= 64)
-        set_(self, 'lean_words', 128 if r <= 32 else 224)
-        set_(self, 'check_lean_counts', self.num_tokens * r > LEAN_MAX_BLOCKS * self.block_m)
-        set_(self, 'split', 1)
-        set_(self, 'ord', 1)
-        set_(self, 'pour', 4)
-        set_(self, 'tail_shed', 1)
+        set_(self, 'lean_words', lean_words)
+        set_(self, 'lean_only', lean_only)
+        set_(self, 'check_lean_counts', check_lean_counts)
         set_(self, 'qbank', 2 * p <= 2048)
         set_(self, 'qb', p if 2 * p <= 2048 else 0)
-        set_(self, 'off_copies', 16)
-        set_(self, 'off_phy2log', 16 + e * 16)
-        set_(self, 'off_num_fixed', 16 + e * 16 + p)
-        set_(self, 'cnt_row_words', eco_count_row_words(e))
+        set_(self, 'pack3', pack3)
+        set_(self, 'cnt_row_words', cnt_row_words)
+        set_(self, 'cnt_stride_v4', cnt_row_words // 4)
+        set_(self, 'max_k', max_k)
+        set_(self, 'max_u', max_u)
+        set_(self, 'ew', align((max_k + 1) // 2, 4))
+        set_(self, 'eoffw', align((max_k + 2) // 2, 4))
+        set_(self, 'rmw', align(max_k * (1 if r <= 32 else 2), 4))
+        set_(self, 'egidw', align(max_u, 4))
+        set_(self, 'roffw', align((r + 2) // 2, 4))
+        set_(self, 'rlistw', align(max_u, 4))
+        set_(self, 'csr_total_words', smem['csr_total_words'])
+        set_(self, 'off_phy2log', off_phy2log)
+        set_(self, 'off_num_fixed', off_num_fixed)
+        set_(self, 'off_fixed_mask', off_fixed_mask)
+        set_(self, 'off_copymask', off_copymask)
+        set_(self, 'off_lean', off_lean)
+        set_(self, 'off_csr', off_lean + lean_words)
         set_(self, 'smem', smem)
         set_(self, 'smem_bytes', smem['size'])
-        assert self.max_u <= 2 * p and self.max_pairs >= self.max_u + 2 * r
-        assert self.em_len >= 30
         if self.fused and self.smem_bytes > ECO_FUSED_PLAN_MAX_SCRATCH_BYTES:
             raise ValueError('ECO placement exceeds the fused planner scratch limit')
 
     def cache_key(self) -> tuple:
-        return tuple((getattr(self, item.name) for item in fields(self)))
+        return tuple(getattr(self, item.name) for item in fields(self))
 
 
 class EcoPlanKernel:
-    """Keep the planner configuration on the Python object so cute erases it at trace time."""
+    """CuTeDSL online ECO planner shared by fused Role 1 CTA 15 and standalone Role 4."""
 
     def __init__(self, config: EcoPlanConfig):
         self.cfg = config
@@ -248,2335 +243,1899 @@ class EcoPlanKernel:
     def kernel(self, meta: cute.Tensor, buffer: cute.Tensor, peers: cute.Tensor, rank: Uint32) -> None:
         plan_smem = cutlass.utils.SmemAllocator()
         slab = cute.recast_ptr(plan_smem.allocate(self.cfg.smem_bytes, 16), dtype=Uint8)
-        self.eco_plan_body(slab, meta.iterator, buffer.iterator, peers.iterator, rank)
+        self.eco_plan_body(slab, meta.iterator, buffer.iterator, rank)
 
     @cute.jit
     def eco_plan_in_role1(self, sm_base: cute.Pointer, meta: cute.Pointer, buffer: cute.Pointer, rank: Uint32) -> None:
-        """Fused entry: the role-1 CTA calls this body inline (former eco_plan_in_role1)."""
-        cfg = self.cfg
-        if Uint32(cute.arch.thread_idx()[0]) < Uint32(cfg.threads):
-            self.eco_plan_body(sm_base, meta, buffer, sm_base, rank)
+        """Fused entry called inline by warps 0..15 of Role 1's planner CTA."""
+        if Uint32(cute.arch.thread_idx()[0]) < Uint32(self.cfg.plan_threads):
+            self.eco_plan_body(sm_base, meta, buffer, rank)
 
     @cute.jit
-    def eco_plan_body(self, sm_base: cute.Pointer, meta: cute.Pointer, buffer: cute.Pointer, peers: cute.Pointer, rank: Uint32) -> None:
+    def _unpack_rank_count(self, table_u32: cute.Pointer, r_idx: Uint32, expert: Uint32) -> Uint32:
         cfg = self.cfg
+        if cutlass.const_expr(cfg.pack3):
+            w = ld_global_cg_u32(table_u32 + r_idx * Uint32(cfg.cnt_row_words) + (expert // Uint32(3)))
+            return (w >> ((expert % Uint32(3)) * Uint32(10))) & Uint32(0x3ff)
+        else:
+            w = ld_global_cg_u32(table_u32 + r_idx * Uint32(cfg.cnt_row_words) + (expert >> Uint32(1)))
+            return (w >> ((expert & Uint32(1)) * Uint32(15))) & Uint32(0x7fff)
+
+    @cute.jit
+    def _rmask64(self, u_rmask: cute.Pointer, ti: Uint32) -> Uint64:
+        if cutlass.const_expr(self.cfg.rs <= 32):
+            return Uint64(_ldu32(u_rmask, ti))
+        return (Uint64(_ldu32(u_rmask, Uint32(2) * ti + Uint32(1))) << Uint64(32)) | \
+               Uint64(_ldu32(u_rmask, Uint32(2) * ti))
+
+    @cute.jit
+    def _select_runtime_bm(self, total_routes: Int32) -> Int32:
+        """Exact float32 mirror of `_get_routed_block_m` from cluster-uniform `total_routes`."""
+        cfg = self.cfg
+        eff_ps = min(cfg.ps, cfg.es + 2 * cfg.rs) if cfg.es > 0 else cfg.ps
+        exp = Float32(total_routes) / Float32(eff_ps)
+        cov = exp + sqrt_rn_f32(exp)
+        bm = Int32(16) if exp <= Float32(10.0) else Int32(32)
+        if exp > Float32(24.0):
+            nblk = ceil_f32_to_i32(cov / Float32(240.0))
+            if nblk == Int32(1) and cov > Float32(192.0) and Int32(cfg.s) < Int32(14):
+                nblk = Int32(2)
+            bm = Int32(240)
+            for cand in (192, 128, 96, 64):
+                if Float32(nblk * cand) >= cov:
+                    bm = Int32(cand)
+            leg_rows = Float32(nblk * bm)
+            done = False
+            for cand in (96, 128, 192):
+                if not done and Int32(cand) < bm:
+                    cblk = ceil_f32_to_i32(cov / Float32(cand))
+                    if cblk - nblk <= Int32(1):
+                        if Float32(cblk * cand + cand) <= leg_rows:
+                            bm = Int32(cand)
+                            done = True
+        if cutlass.const_expr(len(cfg.bm_table) > 0):
+            tbl_done = False
+            for tbl_idx in cutlass.range_constexpr(len(cfg.bm_table)):
+                if not tbl_done and exp <= Float32(cfg.bm_table[tbl_idx][0]):
+                    bm = Int32(cfg.bm_table[tbl_idx][1])
+                    tbl_done = True
+        return bm
+
+    @cute.jit
+    def eco_plan_body(self, sm_base: cute.Pointer, meta: cute.Pointer,
+                      buffer: cute.Pointer, rank: Uint32) -> None:
+        cfg = self.cfg
+        smem = cfg.smem
         tid = Uint32(cute.arch.thread_idx()[0])
         lane = tid % Uint32(32)
         warp = tid // Uint32(32)
         signals = cute.recast_ptr(buffer, dtype=Uint32)
-        peers_u64 = cute.recast_ptr(peers, dtype=Uint64)
-        epoch = ld_volatile_u32(signals + cfg.off_epoch // 4)
+        epoch = _ldu32(signals, cfg.off_epoch // 4)
         gen = epoch & Uint32(1)
-        self._plan_cta(sm_base, meta, signals, peers_u64, rank, tid, lane, warp, epoch, gen)
 
-    @cute.jit
-    def _plan_cta(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer, peers: cute.Pointer, rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32, gen: Uint32) -> None:
-        cfg = self.cfg
-        s = cfg.s
-        if cutlass.const_expr(not cfg.local_rep):
-            if warp >= Uint32(cfg.first_index_warp):
-                nf = ld_global_u32(meta + cfg.off_num_fixed + rank)
-                iw = warp - Uint32(cfg.first_index_warp)
-                nreps = Uint32(s) - nf
-                ri = iw
-                while ri < nreps:
-                    slot = nf + ri
-                    expert = ld_global_u32(meta + cfg.off_phy2log + rank * Uint32(s) + slot)
-                    gs = ld_global_u32(meta + cfg.off_copies + expert * Uint32(16)) & Uint32(65535)
-                    crank = gs // Uint32(s)
-                    cslot0 = gs % Uint32(s)
-                    peer = _ldu64(peers, crank)
-                    csum = cute.make_ptr(
-                        Uint64, peer + Uint64(cfg.off_recv_count_sum +
-                                             (gen * Uint32(s) + cslot0) * Uint32(8)),
-                        cute.AddressSpace.gmem, assumed_align=8)
-                    target_hi = Uint32(cfg.dispatch_sms * cfg.rs)
-                    if lane == Uint32(0):
-                        obs = ld_volatile_u64(csum)
-                        backoff = Uint32(32)
-                        while Uint32(obs >> Uint64(32)) != target_hi:
-                            nanosleep_u32(backoff)
-                            backoff = min(backoff * Uint32(2), Uint32(512))
-                            obs = ld_volatile_u64(csum)
-                        ld_acquire_sys_u64(csum)
-                    bar_warp_sync()
-                    ri += Uint32(2)
-                bar_warp_sync()
-                sync_aligned(64, 3)
-                if tid == Uint32(cfg.first_index_warp * 32):
-                    fence_gpu()
-                    st_release_gpu_u32(signals + cfg.off_reps_ready // 4, epoch + Uint32(1))
-            else:
-                self._plan_warps(sm_base, meta, signals, peers, rank, tid, lane, warp, epoch, gen)
-        else:
-            self._plan_warps(sm_base, meta, signals, peers, rank, tid, lane, warp, epoch, gen)
-
-    @cute.jit
-    def _load_general_tables(self, sm_base: cute.Pointer, unit: cute.Pointer, helper: Uint32) -> None:
-        cfg = self.cfg
-        smem = cfg.smem
-        clen = cute.recast_ptr(sm_base + smem['clen'], dtype=Int32)
-        cst = cute.recast_ptr(sm_base + smem['cst'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        slot_offset = 4 + 2 * cfg.max_g
-        expert_offset = slot_offset + cfg.ps
-        canonical_offset = expert_offset + cfg.es
-        vector = helper
-        while vector < Uint32(cfg.ps // 4):
-            slot_words = ld_global_u32x4(unit + Uint32(slot_offset + 4 * vector))
-            canonical = ld_global_u32x4(unit + Uint32(canonical_offset + 4 * vector))
-            for k in cutlass.range_constexpr(4):
-                clen[4 * vector + k] = Int32(slot_words[k] & Uint32(255))
-                cst[4 * vector + k] = Int32(slot_words[k] >> Uint32(8))
-                cslot[4 * vector + k] = Int32(canonical[k])
-            vector += Uint32(cfg.helpers)
-        vector = helper
-        while vector < Uint32(cfg.es // 4):
-            expert_words = ld_global_u32x4(unit + Uint32(expert_offset + 4 * vector))
-            for k in cutlass.range_constexpr(4):
-                ecnt[4 * vector + k] = Int32(expert_words[k] & Uint32(255))
-                eoff[4 * vector + k] = Int32(expert_words[k] >> Uint32(8))
-            vector += Uint32(cfg.helpers)
-
-    @cute.jit
-    def _plan_warps(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer, peers: cute.Pointer, rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32, gen: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        smem = cfg.smem
         counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
         phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
         plist = cute.recast_ptr(sm_base + smem['plist'], dtype=Uint32)
+        din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
         dip = cute.recast_ptr(sm_base + smem['dip'], dtype=Int32)
-        s_ns = cute.recast_ptr(sm_base + smem['s_ns'], dtype=Int32)
+        emask = cute.recast_ptr(sm_base + smem['emask'], dtype=Uint32)
         s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
         s_warm = cute.recast_ptr(sm_base + smem['s_warm'], dtype=Int32)
         s_prev = cute.recast_ptr(sm_base + smem['s_prev'], dtype=Int32)
-        din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
-        if warp == Uint32(0) and tid == Uint32(0):
-            s_ns[0] = Int32(0)
+        s_plan_bm = cute.recast_ptr(sm_base + smem['s_plan_bm'], dtype=Int32)
+
+        if tid == Uint32(0):
             s_nb[0] = Int32(0)
             s_warm[0] = Int32(0)
             s_prev[0] = Int32(0)
+            s_plan_bm[0] = Int32(cfg.block_m)
+
+        # Helpers (warps 1..15) zero counts, load static EcoMeta tables, and spin on packed OFF_ECO_COUNTS.
         if warp >= Uint32(1):
             helper = tid - Uint32(32)
-            zero_e = helper
-            while zero_e < Uint32(e):
-                counts[zero_e] = Uint32(0)
-                zero_e += Uint32(cfg.helpers)
-            bar_warp_sync()
-            sync_aligned(480, 2)
-            us = meta + ld_global_u32(meta + 15)
-            if cutlass.const_expr(cfg.general_only):
-                self._load_general_tables(sm_base, us, helper)
-            else:
-                lh = ld_global_u32(us + 3)
-                lean_pub = Uint32(1) if lh != Uint32(0) else Uint32(0)
-                if helper == Uint32(0):
-                    plist[cfg.lean_words] = lh >> Uint32(16)
-                    dip[0] = Int32(lean_pub)
-                if lh != Uint32(0) and helper < Uint32(cfg.lean_words):
-                    plist[helper] = ld_global_u32(us + (lh & Uint32(65535)) + helper)
-                if lean_pub != Uint32(0) and helper < Uint32(r):
-                    din2[helper] = Int32(ld_global_u32(meta + cfg.off_num_fixed + helper))
-                if cutlass.const_expr(not cfg.lean_only):
-                    if lean_pub == Uint32(0):
-                        self._load_general_tables(sm_base, us, helper)
-            if cutlass.const_expr(p <= cfg.helpers):
-                if helper < Uint32(p):
-                    phy[helper] = Int32(ld_global_u32(meta + cfg.off_phy2log + helper))
-            else:
-                pv = helper
-                while pv < Uint32(p // 4):
-                    (pw0, pw1, pw2, pw3) = ld_global_u32x4(meta + cfg.off_phy2log + Uint32(4 * pv))
-                    phy[4 * pv] = Int32(pw0)
-                    phy[4 * pv + 1] = Int32(pw1)
-                    phy[4 * pv + 2] = Int32(pw2)
-                    phy[4 * pv + 3] = Int32(pw3)
-                    pv += Uint32(cfg.helpers)
-            tag = epoch // Uint32(2) % Uint32(3) + Uint32(1)
+            ze = helper
+            while ze < Uint32(cfg.es):
+                counts[ze] = Uint32(0)
+                ze += Uint32(cfg.helpers)
+            sync_aligned(cfg.helpers, 2)
+
+            k_rep_lean = ld_global_u32(meta + 13)
+            if cutlass.const_expr(cfg.lean_placement):
+                if cutlass.const_expr(cfg.lean_only) or k_rep_lean != Uint32(0):
+                    if helper == Uint32(0):
+                        plist[cfg.lean_words] = k_rep_lean
+                        dip[0] = Int32(1)
+                    if helper < Uint32(cfg.lean_words):
+                        plist[helper] = ld_global_u32(meta + cfg.off_lean + helper)
+                    if helper < Uint32(cfg.rs):
+                        din2[helper] = Int32(ld_global_u32(meta + cfg.off_num_fixed + helper))
+            if cutlass.const_expr(not cfg.lean_only):
+                if not (cutlass.const_expr(cfg.lean_placement) and k_rep_lean != Uint32(0)):
+                    self._load_csr_and_emask(sm_base, meta, helper)
+                    if helper == Uint32(0):
+                        dip[0] = Int32(0)
+            # Load phy2log[0..P-1] with vectorized u32x4 when P % 4 == 0 (all EcoMeta have P % 8 == 0).
+            pv = helper
+            while pv < Uint32(cfg.ps // 4):
+                w0, w1, w2, w3 = ld_global_u32x4(meta + cfg.off_phy2log + pv * Uint32(4))
+                phy[pv * Uint32(4)] = Int32(w0)
+                phy[pv * Uint32(4) + Uint32(1)] = Int32(w1)
+                phy[pv * Uint32(4) + Uint32(2)] = Int32(w2)
+                phy[pv * Uint32(4) + Uint32(3)] = Int32(w3)
+                pv += Uint32(cfg.helpers)
+            # Load static emask[0..R*em_w-1] even on Lean so self/rank-0 fixed slot checks are uniform.
+            if cutlass.const_expr(cfg.lean_placement):
+                if cutlass.const_expr(cfg.lean_only) or k_rep_lean != Uint32(0):
+                    fm_w = helper
+                    while fm_w < Uint32(cfg.rs * cfg.em_w):
+                        emask[fm_w] = ld_global_u32(meta + cfg.off_fixed_mask + fm_w)
+                        fm_w += Uint32(cfg.helpers)
+
+            # Collect packed OFF_ECO_COUNTS[gen] across all R source ranks via multi-source bitmask polling.
+            tag = (epoch // Uint32(2)) % Uint32(3) + Uint32(1)
             taghi = tag << Uint32(ECO_COUNT_TAG_SHIFT)
-            table = signals + cfg.off_eco_counts // 4 + gen * Uint32(r * cfg.cnt_row_words)
-            k_vectors = cfg.cnt_row_words // 4
-            # Only partitions with at least one source rank can contribute.
-            k_split = min(r, max(1, cfg.helpers // k_vectors))
-            k_max_src = (r + k_split - 1) // k_split
+            table = signals + cfg.off_eco_counts // 4 + gen * Uint32(cfg.rs * cfg.cnt_row_words)
+            k_vectors = cfg.cnt_stride_v4
+            k_split = min(cfg.rs, max(1, cfg.helpers // k_vectors))
+            k_max_src = (cfg.rs + k_split - 1) // k_split
             item = helper
             while item < Uint32(k_vectors * k_split):
                 cv = item % Uint32(k_vectors)
                 part = item // Uint32(k_vectors)
-                sums = [Uint32(0)] * 4
-                for b in cutlass.range_constexpr(k_max_src):
-                    src_b = part + Uint32(b * k_split)
-                    valid = src_b < Uint32(r)
-                    src_c = min(src_b, Uint32(r - 1))
-                    addr = table + (src_c * Uint32(k_vectors) + cv) * Uint32(4)
-                    (l0, l1, l2, l3) = ld_global_cg_u32x4(addr)
-                    w0 = l0 if valid else taghi
-                    w1 = l1 if valid else taghi
-                    w2 = l2 if valid else taghi
-                    w3 = l3 if valid else taghi
-                    stale = (w0 ^ taghi | w1 ^ taghi | w2 ^ taghi | w3 ^ taghi) & Uint32(3 << ECO_COUNT_TAG_SHIFT) != Uint32(0)
-                    while stale:
-                        nanosleep_u32(Uint32(192))
-                        (w0, w1, w2, w3) = ld_volatile_u32x4(addr)
-                        stale = (w0 ^ taghi | w1 ^ taghi | w2 ^ taghi | w3 ^ taghi) & Uint32(3 << ECO_COUNT_TAG_SHIFT) != Uint32(0)
-                    words = (w0, w1, w2, w3)
-                    for k in cutlass.range_constexpr(4):
-                        sums[k] += words[k] & Uint32(ECO_COUNT_MASK)
-                for k in cutlass.range_constexpr(4):
-                    if cv * Uint32(4) + Uint32(k) < Uint32(e):
-                        atom_shared_add_u32(counts + cv * Uint32(4) + Uint32(k), sums[k])
+                if cutlass.const_expr(cfg.pack3):
+                    sums = [Uint32(0)] * 12
+                    pending = Uint32((1 << k_max_src) - 1)
+                    spin = Uint32(0)
+                    while pending != Uint32(0):
+                        progressed = False
+                        for b in cutlass.range_constexpr(k_max_src):
+                            if ((pending >> Uint32(b)) & Uint32(1)) != Uint32(0):
+                                src_b = part + Uint32(b * k_split)
+                                if src_b >= Uint32(cfg.rs):
+                                    pending &= ~(Uint32(1) << Uint32(b))
+                                    progressed = True
+                                else:
+                                    addr = table + (src_b * Uint32(k_vectors) + cv) * Uint32(4)
+                                    w0, w1, w2, w3 = ld_global_cg_u32x4(addr)
+                                    ready = (((w0 ^ taghi) | (w1 ^ taghi) | (w2 ^ taghi) | (w3 ^ taghi)) &
+                                             Uint32(3 << ECO_COUNT_TAG_SHIFT)) == Uint32(0)
+                                    if ready:
+                                        ws = (w0, w1, w2, w3)
+                                        for k in cutlass.range_constexpr(4):
+                                            sums[3 * k] += ws[k] & Uint32(0x3ff)
+                                            sums[3 * k + 1] += (ws[k] >> Uint32(10)) & Uint32(0x3ff)
+                                            sums[3 * k + 2] += (ws[k] >> Uint32(20)) & Uint32(0x3ff)
+                                        pending &= ~(Uint32(1) << Uint32(b))
+                                        progressed = True
+                        if pending != Uint32(0):
+                            if progressed:
+                                spin = Uint32(0)
+                            elif spin < Uint32(64):
+                                spin += Uint32(1)
+                            else:
+                                nanosleep_u32(Uint32(32))
+                    for idx in cutlass.range_constexpr(12):
+                        e_idx = cv * Uint32(12) + Uint32(idx)
+                        if e_idx < Uint32(cfg.es):
+                            atom_shared_add_u32(counts + e_idx, sums[idx])
+                else:
+                    sums = [Uint32(0)] * 8
+                    pending = Uint32((1 << k_max_src) - 1)
+                    spin = Uint32(0)
+                    while pending != Uint32(0):
+                        progressed = False
+                        for b in cutlass.range_constexpr(k_max_src):
+                            if ((pending >> Uint32(b)) & Uint32(1)) != Uint32(0):
+                                src_b = part + Uint32(b * k_split)
+                                if src_b >= Uint32(cfg.rs):
+                                    pending &= ~(Uint32(1) << Uint32(b))
+                                    progressed = True
+                                else:
+                                    addr = table + (src_b * Uint32(k_vectors) + cv) * Uint32(4)
+                                    w0, w1, w2, w3 = ld_global_cg_u32x4(addr)
+                                    ready = (((w0 ^ taghi) | (w1 ^ taghi) | (w2 ^ taghi) | (w3 ^ taghi)) &
+                                             Uint32(3 << ECO_COUNT_TAG_SHIFT)) == Uint32(0)
+                                    if ready:
+                                        ws = (w0, w1, w2, w3)
+                                        for k in cutlass.range_constexpr(4):
+                                            sums[2 * k] += ws[k] & Uint32(0x7fff)
+                                            sums[2 * k + 1] += (ws[k] >> Uint32(15)) & Uint32(0x7fff)
+                                        pending &= ~(Uint32(1) << Uint32(b))
+                                        progressed = True
+                        if pending != Uint32(0):
+                            if progressed:
+                                spin = Uint32(0)
+                            elif spin < Uint32(64):
+                                spin += Uint32(1)
+                            else:
+                                nanosleep_u32(Uint32(32))
+                    for idx in cutlass.range_constexpr(8):
+                        e_idx = cv * Uint32(8) + Uint32(idx)
+                        if e_idx < Uint32(cfg.es):
+                            atom_shared_add_u32(counts + e_idx, sums[idx])
                 item += Uint32(cfg.helpers)
+
         bar_warp_sync()
-        sync_aligned(512, 1)
-        if cutlass.const_expr(cfg.general_only):
-            lean = False
-        elif cutlass.const_expr(cfg.lean_only):
-            lean = True
+        sync_aligned(cfg.plan_threads, 1)
+
+        # Runtime auto block_m (cluster-uniform across all ranks from total_routes).
+        if cutlass.const_expr(cfg.auto_bm):
+            if warp == Uint32(0):
+                tot_lane = Int32(0)
+                ei = lane
+                while ei < Uint32(cfg.es):
+                    tot_lane += Int32(counts[ei])
+                    ei += Uint32(32)
+                tot_routes = Int32(cute.arch.warp_redux_sync(tot_lane, 'add'))
+                if lane == Uint32(0):
+                    s_plan_bm[0] = self._select_runtime_bm(tot_routes)
+            sync_aligned(cfg.plan_threads, 1)
+
+        bm = _ldi32(s_plan_bm, 0) if cutlass.const_expr(cfg.auto_bm) else Int32(cfg.block_m)
+
+        use_lean = cutlass.const_expr(cfg.lean_only)
+        if cutlass.const_expr(not cfg.lean_only):
+            use_lean = _ldi32(dip, 0) != Int32(0)
+            if cutlass.const_expr(cfg.check_lean_counts and cfg.lean_placement):
+                if use_lean:
+                    if warp == Uint32(0):
+                        k_rep_chk = _ldu32(plist, cfg.lean_words)
+                        over = False
+                        if lane < k_rep_chk:
+                            over = _ldu32(counts, _ldu32(plist, lane)) > Uint32(LEAN_MAX_BLOCKS) * Uint32(bm)
+                        if cute.arch.vote_ballot_sync(over) != Uint32(0):
+                            if lane == Uint32(0):
+                                dip[0] = Int32(0)
+                    sync_aligned(cfg.plan_threads, 1)
+                    if _ldi32(dip, 0) == Int32(0):
+                        use_lean = False
+                        if warp >= Uint32(1):
+                            self._load_csr_and_emask(sm_base, meta, tid - Uint32(32))
+                        sync_aligned(cfg.plan_threads, 1)
+
+        if cutlass.const_expr(cfg.lean_only):
+            if cutlass.const_expr(cfg.rs <= 32):
+                self._solve_and_publish_lean32(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
+            else:
+                self._solve_and_publish_lean64(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
+        elif cutlass.const_expr(cfg.lean_placement):
+            if use_lean:
+                if cutlass.const_expr(cfg.rs <= 32):
+                    self._solve_and_publish_lean32(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
+                else:
+                    self._solve_and_publish_lean64(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
+            else:
+                self._solve_and_publish_csr(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
         else:
-            lean = _ldu32(plist, cfg.lean_words) != Uint32(0)
-        if cutlass.const_expr(cfg.check_lean_counts and not cfg.general_only):
-            if lean:
-                if warp == Uint32(0):
-                    lean_experts = _ldu32(plist, cfg.lean_words)
-                    exceeds_limit = False
-                    if lane < lean_experts:
-                        expert = _ldu32(plist, lane)
-                        exceeds_limit = _ldu32(counts, expert) > Uint32(LEAN_MAX_BLOCKS * cfg.block_m)
-                    # Waterfill and repair can move all of an expert's blocks
-                    # to one copy. Every intermediate Bk field must still fit.
-                    use_lean = cute.arch.vote_ballot_sync(exceeds_limit) == Uint32(0)
-                    if lane == Uint32(0):
-                        st_volatile_shared_s32(dip, Int32(use_lean))
-                sync_aligned(512, 1)
-                lean = ld_volatile_shared_s32(dip) != Int32(0)
-                if not lean:
-                    if warp >= Uint32(1):
-                        unit = meta + ld_global_u32(meta + 15)
-                        self._load_general_tables(sm_base, unit, tid - Uint32(32))
-                    sync_aligned(512, 1)
-        lpub = Uint32(lean)
-        if cutlass.const_expr(cfg.general_only):
-            self._general_or_even(sm_base, meta, signals, rank, tid, lane, warp, epoch)
-        elif cutlass.const_expr(r <= 32):
-            if lean:
-                self._lean_init(sm_base, signals, rank, tid, lane, warp, epoch, lpub)
-                bar_warp_sync()
-                sync_aligned(512, 1)
-                self._lean_solve(sm_base, signals, rank, lane, warp, epoch, lpub)
-                self._lean_materialize(sm_base, signals, lane, warp, epoch, lpub)
-            elif cutlass.const_expr(not cfg.lean_only):
-                self._general_or_even(sm_base, meta, signals, rank, tid, lane, warp, epoch)
-        elif lpub != Uint32(0):
-            self._lean_ep64(sm_base, signals, rank, lane, warp, epoch)
-        else:
-            self._general_or_even(sm_base, meta, signals, rank, tid, lane, warp, epoch)
-        self._publish(sm_base, meta, signals, rank, tid, lane, warp, epoch, lpub)
+            self._solve_and_publish_csr(sm_base, meta, signals, rank, tid, lane, warp, epoch, gen, bm)
 
     @cute.jit
-    def _general_or_even(self, sm_base: cute.Pointer, meta: cute.Pointer,
-                         signals: cute.Pointer, rank: Uint32, tid: Uint32,
-                         lane: Uint32, warp: Uint32, epoch: Uint32) -> None:
+    def _load_csr_and_emask(self, sm_base: cute.Pointer, meta: cute.Pointer, helper: Uint32) -> None:
         cfg = self.cfg
         smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        fallback = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
-        if warp == Uint32(0):
-            units = Uint32(0)
-            too_large = False
-            expert = lane
-            while expert < Uint32(cfg.es):
-                if _ldi32(ecnt, expert) > Int32(1):
-                    count = _ldu32(counts, expert)
-                    blocks = (count + Uint32(cfg.block_m - 1)) // Uint32(cfg.block_m)
-                    units += blocks
-                    # The general planner's keys have 13 count bits and its
-                    # work units use a six-bit block count per expert.
-                    too_large = too_large or count >= Uint32(8192) or blocks >= Uint32(64)
-                expert += Uint32(32)
-            max_units = cute.arch.warp_redux_sync(units, 'add')
-            any_large = cute.arch.vote_ballot_sync(too_large) != Uint32(0)
-            if lane == Uint32(0):
-                st_volatile_shared_s32(fallback, Int32(any_large or max_units > Uint32(cfg.max_u)))
-        sync_aligned(512, 1)
-        if ld_volatile_shared_s32(fallback) != Int32(0):
-            # Split the full count across active copies in canonical order.
-            # The packed waterfill workspace cannot represent this histogram.
-            phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-            clen = cute.recast_ptr(sm_base + smem['clen'], dtype=Int32)
-            cst = cute.recast_ptr(sm_base + smem['cst'], dtype=Int32)
-            cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-            quotas = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-            slot = tid
-            while slot < Uint32(cfg.ps):
-                copies = Uint32(_ldi32(clen, slot))
-                quota = Uint32(0)
-                if copies != Uint32(0):
-                    start = Uint32(_ldi32(cst, slot))
-                    ordinal = Uint32(0)
-                    while ordinal + Uint32(1) < copies and _ldu32(cslot, start + ordinal) < slot:
-                        ordinal += Uint32(1)
-                    count = _ldu32(counts, _ldi32(phy, slot))
-                    quota = count // copies + Uint32(ordinal < count % copies)
-                quotas[slot] = Int32(quota)
-                slot += Uint32(cfg.plan_threads)
-            sync_aligned(512, 1)
-        else:
-            self._general_path(sm_base, meta, signals, rank, tid, lane, warp, epoch)
+        uh = ld_global_u32(meta + 14)
+        src4 = meta + Uint32(cfg.off_csr)
+        dst4 = cute.recast_ptr(sm_base + smem['csr_e'], dtype=Uint32)
+        v = helper
+        while v < Uint32(cfg.csr_total_words // 4):
+            w0, w1, w2, w3 = ld_global_u32x4(src4 + v * Uint32(4))
+            dst4[v * Uint32(4)] = w0
+            dst4[v * Uint32(4) + Uint32(1)] = w1
+            dst4[v * Uint32(4) + Uint32(2)] = w2
+            dst4[v * Uint32(4) + Uint32(3)] = w3
+            v += Uint32(cfg.helpers)
+        ublk = cute.recast_ptr(sm_base + smem['csr_ublk'], dtype=Uint32)
+        u = helper
+        while u < Uint32(cfg.egidw):
+            ublk[u] = Uint32(0)
+            u += Uint32(cfg.helpers)
+        emask = cute.recast_ptr(sm_base + smem['emask'], dtype=Uint32)
+        fm_w = helper
+        while fm_w < Uint32(cfg.rs * cfg.em_w):
+            emask[fm_w] = ld_global_u32(meta + cfg.off_fixed_mask + fm_w)
+            fm_w += Uint32(cfg.helpers)
+        if helper == Uint32(0):
+            hdr = cute.recast_ptr(sm_base + smem['csr_hdr'], dtype=Uint32)
+            hdr[0] = uh & Uint32(0xffff)
+            hdr[1] = uh >> Uint32(16)
 
     @cute.jit
-    def _lean_init(self, sm_base: cute.Pointer, signals: cute.Pointer, rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32, use_lpub: Uint32) -> None:
+    def _wait_local_rep_sums(self, signals: cute.Pointer, gen: Uint32, rank: Uint32,
+                             emask: cute.Pointer, lane: Uint32) -> None:
         cfg = self.cfg
-        (p, r, s) = (cfg.ps, cfg.rs, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        clen = cute.recast_ptr(sm_base + smem['clen'], dtype=Int32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
-        k_qb = cfg.qb
-        oq0 = signals + cfg.off_quota // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        os0 = signals + cfg.off_quota_start // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        if use_lpub != Uint32(0):
-            if cutlass.const_expr(r <= 16):
-                if warp < Uint32(r):
-                    hb = Int32(0)
-                    ha = Int32(0)
-                    ht = Int32(0)
-                    hloc = lane
-                    while hloc < Uint32(s):
-                        gs = warp * Uint32(s) + hloc
-                        is_fx = Int32(hloc) < _ldi32(din2, warp)
-                        qs0 = Int32(0)
-                        if is_fx:
-                            qs0 = Int32(_ldu32(counts, _ldi32(phy, gs)))
-                        q[gs] = qs0
-                        oq0[gs] = Uint32(qs0)
-                        os0[gs] = Uint32(0)
-                        hb += (qs0 + Int32(bm - 1)) // Int32(bm) if qs0 > Int32(0) else Int32(0)
-                        ha += Int32(1) if qs0 > Int32(0) else Int32(0)
-                        ht += qs0
-                        hloc += Uint32(32)
-                    hb = Int32(cute.arch.warp_redux_sync(hb, 'add'))
-                    ha = Int32(cute.arch.warp_redux_sync(ha, 'add'))
-                    ht = Int32(cute.arch.warp_redux_sync(ht, 'add'))
-                    if lane == Uint32(0):
-                        T0[warp] = hb
-                        T[warp] = ha
-                        dk2[warp] = ht
-            else:
-                hr = warp << Uint32(1) | lane >> Uint32(4)
-                local_lane = lane & Uint32(15)
-                hb = Int32(0)
-                ha = Int32(0)
-                ht = Int32(0)
-                if hr < Uint32(r):
-                    hloc = local_lane
-                    while hloc < Uint32(s):
-                        gs = hr * Uint32(s) + hloc
-                        is_fixed = Int32(hloc) < _ldi32(din2, hr)
-                        quota = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fixed else Int32(0)
-                        q[gs] = quota
-                        oq0[gs] = Uint32(quota)
-                        os0[gs] = Uint32(0)
-                        hb += (quota + Int32(bm - 1)) // Int32(bm) if quota > Int32(0) else Int32(0)
-                        ha += Int32(1) if quota > Int32(0) else Int32(0)
-                        ht += quota
-                        hloc += Uint32(16)
-                for off in (8, 4, 2, 1):
-                    hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
-                    ha += Int32(cute.arch.shuffle_sync_bfly(ha, offset=off, mask=-1, mask_and_clamp=31))
-                    ht += Int32(cute.arch.shuffle_sync_bfly(ht, offset=off, mask=-1, mask_and_clamp=31))
-                if hr < Uint32(r) and local_lane == Uint32(0):
-                    T0[hr] = hb
-                    T[hr] = ha
-                    dk2[hr] = ht
-        else:
-            si = tid
-            while si < Uint32(p):
-                q[si] = Int32(_ldu32(counts, _ldi32(phy, si))) if _ldi32(clen, si) == Int32(1) else Int32(0)
-                si += Uint32(cfg.plan_threads)
-            bar_warp_sync()
-            sync_aligned(512, 1)
-            if cutlass.const_expr(r <= 16):
-                if warp < Uint32(r):
-                    hb = Int32(0)
-                    ha = Int32(0)
-                    ht = Int32(0)
-                    hloc = lane
-                    while hloc < Uint32(s):
-                        qs0 = _ldi32(q, warp * Uint32(s) + hloc)
-                        hb += (qs0 + Int32(bm - 1)) // Int32(bm) if qs0 > Int32(0) else Int32(0)
-                        ha += Int32(1) if qs0 > Int32(0) else Int32(0)
-                        ht += qs0
-                        hloc += Uint32(32)
-                    hb = Int32(cute.arch.warp_redux_sync(hb, 'add'))
-                    ha = Int32(cute.arch.warp_redux_sync(ha, 'add'))
-                    ht = Int32(cute.arch.warp_redux_sync(ht, 'add'))
-                    if lane == Uint32(0):
-                        T0[warp] = hb
-                        T[warp] = ha
-                        dk2[warp] = ht
-            else:
-                hr = warp << Uint32(1) | lane >> Uint32(4)
-                local_lane = lane & Uint32(15)
-                hb = Int32(0)
-                ha = Int32(0)
-                ht = Int32(0)
-                if hr < Uint32(r):
-                    hloc = local_lane
-                    while hloc < Uint32(s):
-                        quota = _ldi32(q, hr * Uint32(s) + hloc)
-                        hb += (quota + Int32(bm - 1)) // Int32(bm) if quota > Int32(0) else Int32(0)
-                        ha += Int32(1) if quota > Int32(0) else Int32(0)
-                        ht += quota
-                        hloc += Uint32(16)
-                for off in (8, 4, 2, 1):
-                    hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
-                    ha += Int32(cute.arch.shuffle_sync_bfly(ha, offset=off, mask=-1, mask_and_clamp=31))
-                    ht += Int32(cute.arch.shuffle_sync_bfly(ht, offset=off, mask=-1, mask_and_clamp=31))
-                if hr < Uint32(r) and local_lane == Uint32(0):
-                    T0[hr] = hb
-                    T[hr] = ha
-                    dk2[hr] = ht
+        target_hi = Uint32(cfg.dispatch_sms * cfg.rs)
+        s = lane
+        while s < Uint32(cfg.s):
+            is_fx = ((_ldu32(emask, rank * Uint32(cfg.em_w) + (s >> Uint32(5))) >> (s & Uint32(31))) & Uint32(1)) != Uint32(0)
+            if not is_fx:
+                lsum = cute.recast_ptr(
+                    signals + cfg.off_recv_count_sum // 4 +
+                    (gen * Uint32(cfg.s) + s) * Uint32(2), dtype=Uint64)
+                obs = ld_acquire_gpu_u64(lsum)
+                while Uint32(obs >> Uint64(32)) != target_hi:
+                    nanosleep_u32(Uint32(32))
+                    obs = ld_acquire_gpu_u64(lsum)
+            s += Uint32(32)
 
     @cute.jit
-    def _lean_solve(self, sm_base: cute.Pointer, signals: cute.Pointer, rank: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32, use_lpub: Uint32) -> None:
+    def _solve_and_publish_lean32(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer,
+                                  rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32,
+                                  epoch: Uint32, gen: Uint32, bm: Int32) -> None:
+        """Register fast path for `R <= 32`, `<= 32` replicated experts, `<= 4` tail replica slots/rank."""
         cfg = self.cfg
-        (p, r, s) = (cfg.ps, cfg.rs, cfg.s)
-        (bm, wb, wa) = (cfg.block_m, cfg.wb, cfg.wa)
+        p, r, s = cfg.ps, cfg.rs, cfg.s
         smem = cfg.smem
         counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
         phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
         plist = cute.recast_ptr(sm_base + smem['plist'], dtype=Uint32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
+        emask = cute.recast_ptr(sm_base + smem['emask'], dtype=Uint32)
         T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
         Bk = cute.recast_ptr(sm_base + smem['Bk'], dtype=Uint32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        s_ns = cute.recast_ptr(sm_base + smem['s_ns'], dtype=Int32)
-        s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
-        s_warm = cute.recast_ptr(sm_base + smem['s_warm'], dtype=Int32)
+        din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
         csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
         oadd = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
+        s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
+        s_warm = cute.recast_ptr(sm_base + smem['s_warm'], dtype=Int32)
+        s_prev = cute.recast_ptr(sm_base + smem['s_prev'], dtype=Int32)
+        oq = signals + cfg.off_quota // 4 + gen * Uint32(cfg.qb)
+        os_ = signals + cfg.off_quota_start // 4 + gen * Uint32(cfg.qb)
+
+        # Phase A: fixed-slot base loads in SMEM/registers only (zero global stores on critical path!).
+        if cutlass.const_expr(r <= 16):
+            if warp < Uint32(r):
+                hb = Int32(0)
+                hb_local = Int32(0)
+                hloc = lane
+                while hloc < Uint32(s):
+                    gs = warp * Uint32(s) + hloc
+                    is_fx = Int32(hloc) < _ldi32(din2, warp)
+                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                    if is_fx and warp == rank and qs0 > Int32(0):
+                        hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    if qs0 > Int32(0):
+                        hb += (qs0 + bm - Int32(1)) // bm
+                    hloc += Uint32(32)
+                hb = Int32(cute.arch.warp_redux_sync(hb, 'add'))
+                if cutlass.const_expr(cfg.auto_bm):
+                    hb_local = Int32(cute.arch.warp_redux_sync(hb_local, 'add'))
+                if lane == Uint32(0):
+                    T0[warp] = hb
+                    if warp == rank:
+                        s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
+        else:
+            hr = (warp << Uint32(1)) | (lane >> Uint32(4))
+            loc0 = lane & Uint32(15)
+            hb = Int32(0)
+            hb_local = Int32(0)
+            if hr < Uint32(r):
+                hloc = loc0
+                while hloc < Uint32(s):
+                    gs = hr * Uint32(s) + hloc
+                    is_fx = Int32(hloc) < _ldi32(din2, hr)
+                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                    if is_fx and hr == rank and qs0 > Int32(0):
+                        hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    if qs0 > Int32(0):
+                        hb += (qs0 + bm - Int32(1)) // bm
+                    hloc += Uint32(16)
+            for off in (8, 4, 2, 1):
+                hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
+                if cutlass.const_expr(cfg.auto_bm):
+                    hb_local += Int32(cute.arch.shuffle_sync_bfly(hb_local, offset=off, mask=-1, mask_and_clamp=31))
+            if hr < Uint32(r) and loc0 == Uint32(0):
+                T0[hr] = hb
+                if hr == rank:
+                    s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
         if warp == Uint32(0):
             Bk[lane] = Uint32(0)
             if lane >= Uint32(r):
                 T0[lane] = Int32(0)
-                T[lane] = Int32(0)
-                dk2[lane] = Int32(0)
+            k_rep_tot = _ldu32(plist, cfg.lean_words)
+            ne_l = _ldu32(counts, _ldu32(plist, lane)) if lane < k_rep_tot else Uint32(0)
+            nb_l = (ne_l + Uint32(bm - 1)) // Uint32(bm) if ne_l > Uint32(0) else Uint32(0)
+            rs0 = Int32(cute.arch.warp_redux_sync(Int32(nb_l), 'add'))
+            if lane == Uint32(0):
+                s_warm[0] = rs0
+            csh[lane] = Int32(nb_l)
+            oadd[lane] = Int32(ne_l)
+        sync_aligned(cfg.plan_threads, 1)
+
+        # Phase B: 6-warp parallel HPOUR=4 waterfill + Warp-6 local recv-count-sum acquire.
+        k_rep_tot = Int32(_ldu32(plist, cfg.lean_words))
+        if warp < Uint32(6):
             f_b = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
             fm0 = Int32(cute.arch.warp_redux_sync(f_b, 'max'))
             fs0 = Int32(cute.arch.warp_redux_sync(f_b, 'add'))
-            ne_l = Uint32(0)
-            if lane < _ldu32(plist, 128):
-                ne_l = _ldu32(counts, _ldu32(plist, lane))
-            nb_l = Uint32(0)
-            if ne_l > Uint32(0):
-                nb_l = (ne_l + Uint32(bm - 1)) // Uint32(bm)
-            rs0 = Int32(cute.arch.warp_redux_sync(Int32(nb_l), 'add'))
-            if lane == Uint32(0):
-                s_ns[0] = fm0
-                s_nb[0] = max(fm0, (fs0 + rs0 + Int32(r - 1)) // Int32(r))
-            be_l = Uint32(0)
-            if nb_l > Uint32(0):
-                be_l = fast_udiv_u32(ne_l, nb_l)
-            csh[lane] = Int32(nb_l << Uint32(16) | be_l)
-            oadd[lane] = Int32(ne_l) - Int32(be_l * nb_l)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        for step in cutlass.range_constexpr(6):
-            i = Int32(step * 6) + Int32(warp)
-            if warp < Uint32(6) and i < Int32(_ldu32(plist, 128)):
-                nb_be = _ldi32(csh, i)
-                if nb_be != Int32(0):
-                    tpk = _ldu32(plist, 64 + lane) if lane < Uint32(r) else Uint32(4294967295)
-                    rem_d = Uint32(0)
-                    for k in cutlass.range_constexpr(4):
-                        tk = tpk >> Uint32(8 * k) & Uint32(255)
-                        if tk < Uint32(32) and Int32(tk) > i:
-                            rem_d += Uint32(1)
-                    nb = nb_be >> Int32(16)
-                    has = lane < Uint32(r) and _ldu32(plist, 32 + i) >> lane & Uint32(1) != Uint32(0)
-                    snap_b = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
-                    wi = Uint32(0)
-                    if cutlass.const_expr(cfg.pour == 4):
-                        lb_p4 = _ldi32(s_nb, 0)
-                        rem_u = nb
-                        while rem_u > Int32(0):
-                            cb = snap_b + Int32(wi)
-                            cand = Uint32(cb) << Uint32(11) | rem_d << Uint32(5) | lane if has else Uint32(4294967295)
-                            win = Uint32(cute.arch.warp_redux_sync(cand, 'umin')) & Uint32(31)
-                            cb_w = Int32(cute.arch.shuffle_sync(cb, win))
-                            wi_w = Int32(cute.arch.shuffle_sync(Int32(wi), win))
-                            take = Int32(2) if rem_u >= Int32(2) and wi_w == Int32(0) and (cb_w + Int32(2) <= lb_p4) else Int32(1)
-                            if lane == win:
-                                wi += Uint32(take)
-                            rem_u -= take
-                    else:
-                        u = Int32(0)
-                        while u < nb:
-                            cand = Uint32(snap_b + Int32(wi)) << Uint32(11) | rem_d << Uint32(5) | lane if has else Uint32(4294967295)
-                            if Uint32(cute.arch.warp_redux_sync(cand, 'umin')) & Uint32(31) == lane:
-                                wi += Uint32(1)
-                            u += Int32(1)
-                    if wi > Uint32(0):
-                        for k in cutlass.range_constexpr(4):
-                            if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(i):
-                                atom_shared_or_u32(Bk + lane, wi << Uint32(8 * k))
-                        atom_shared_add_u32(cute.recast_ptr(T0 + lane, dtype=Uint32), wi)
-                        atom_shared_add_u32(cute.recast_ptr(dk2 + lane, dtype=Uint32), wi * (Uint32(nb_be) & Uint32(65535)))
-            bar_warp_sync()
-            sync_aligned(512, 1)
-        if warp == Uint32(0):
-            k_r_mask_all = Uint32(4294967295) if r == 32 else Uint32((1 << r) - 1)
-            my_b = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
-            lb0 = max(_ldi32(s_ns, 0), (Int32(cute.arch.warp_redux_sync(my_b, 'add')) + Int32(r - 1)) // Int32(r))
-            top0 = Int32(cute.arch.warp_redux_sync(my_b, 'max'))
-            need_hop = top0 > lb0
-            if top0 == lb0 + Int32(1):
-                wpk_c = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
-                act_c = Int32(0)
-                if lane < Uint32(r):
-                    act_c = _ldi32(T, lane) + (Int32(1) if wpk_c & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_c >> Uint32(8) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_c >> Uint32(16) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_c >> Uint32(24) != Uint32(0) else Int32(0))
-                est = Int32(wb) * my_b + Int32(wa) * act_c + _ldi32(dk2, lane) if lane < Uint32(r) else Int32(0)
-                hi_est = Int32(cute.arch.warp_redux_sync(est if lane < Uint32(r) and my_b == top0 else Int32(0), 'max'))
-                lo_est = Int32(cute.arch.warp_redux_sync(est if lane < Uint32(r) and my_b < top0 else Int32(0), 'max'))
-                if hi_est <= lo_est:
-                    need_hop = False
-            if need_hop:
-                if lane == Uint32(0):
-                    s_nb[0] = lb0
-                    s_warm[0] = Int32(5) if cfg.pour > 0 else Int32(3)
-                bar_warp_sync()
-                go = _ldi32(s_warm, 0) > Int32(0)
-                while go:
-                    if lane == Uint32(0):
-                        s_warm[0] = _ldi32(s_warm, 0) - Int32(1)
-                    top_b = Int32(cute.arch.warp_redux_sync(my_b, 'max'))
-                    go = top_b > _ldi32(s_nb, 0)
-                    low = Uint32(0)
-                    peak = Uint32(0)
-                    my_adj = Uint32(0)
-                    used = Uint32(0)
-                    ne_cnt = Int32(0)
-                    if go:
-                        low = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and my_b <= top_b - Int32(2)))
-                        go = low != Uint32(0)
-                    if go:
-                        peak = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and my_b == top_b))
-                        my_adj = Uint32(0)
-                        if lane < Uint32(r):
-                            tpk0 = _ldu32(plist, 64 + lane)
-                            wpk0 = _ldu32(Bk, lane)
+            lb_p4 = max(fm0, (fs0 + _ldi32(s_warm, 0) + Int32(r - 1)) // Int32(r))
+            if warp == Uint32(0) and lane == Uint32(0):
+                s_nb[0] = lb_p4
+            if _ldi32(s_warm, 0) > Int32(0):
+                tpk = _ldu32(plist, Uint32(64) + lane) if lane < Uint32(r) else Uint32(0xffffffff)
+                for step in cutlass.range_constexpr(6):
+                    if step * 6 < k_rep_tot:
+                        i = Int32(step * 6) + Int32(warp)
+                        snap_b = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
+                        wi = Uint32(0)
+                        nb = Int32(0)
+                        if i < k_rep_tot:
+                            nb = _ldi32(csh, i)
+                            if nb > Int32(0):
+                                rem_d = Uint32(0)
+                                for k in cutlass.range_constexpr(4):
+                                    tk = (tpk >> Uint32(8 * k)) & Uint32(255)
+                                    if tk < Uint32(32) and Int32(tk) > i:
+                                        rem_d += Uint32(1)
+                                has = lane < Uint32(r) and (((_ldu32(plist, Uint32(32) + Uint32(i)) >> lane) & Uint32(1)) != Uint32(0))
+                                rem_u = nb
+                                while rem_u > Int32(0):
+                                    cb = snap_b + Int32(wi)
+                                    open_pen = Uint32(0) if wi > Uint32(0) else Uint32(1)
+                                    cand = ((Uint32(cb) << Uint32(11)) | (open_pen << Uint32(10)) |
+                                            (rem_d << Uint32(5)) | lane) if has else Uint32(0xffffffff)
+                                    cmin = Uint32(cute.arch.warp_redux_sync(cand, 'umin'))
+                                    win = cmin & Uint32(31)
+                                    cb_w = Int32(cmin >> Uint32(11))
+                                    wi_w = Int32(cute.arch.shuffle_sync(Int32(wi), win))
+                                    take = Int32(2) if (rem_u >= Int32(2) and wi_w == Int32(0) and (cb_w + Int32(2) <= lb_p4)) else Int32(1)
+                                    if lane == win:
+                                        wi += Uint32(take)
+                                    rem_u -= take
+                        sync_aligned(192, 4)
+                        if wi > Uint32(0):
                             for k in cutlass.range_constexpr(4):
-                                tk = tpk0 >> Uint32(8 * k) & Uint32(255)
-                                if wpk0 >> Uint32(8 * k) & Uint32(255) > Uint32(0) and tk < Uint32(32):
-                                    my_adj |= _ldu32(plist, 32 + Int32(tk))
-                        my_adj &= ~(Uint32(1) << lane)
-                        used = Uint32(0)
-                        ne_cnt = Int32(0)
-                        pk_it = peak
-                        go_a = pk_it != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt < Int32(24))
-                        while go_a:
-                            p_idx = warp_first_set_bit(pk_it)
-                            pk_it &= pk_it - Uint32(1)
-                            if used >> p_idx & Uint32(1) == Uint32(0):
-                                cd = Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & low & ~used
-                                if cd != Uint32(0):
-                                    b_idx = warp_first_set_bit(cd)
-                                    used |= Uint32(1) << p_idx | Uint32(1) << b_idx
-                                    if lane == Uint32(0):
-                                        T0[ne_cnt] = Int32(p_idx << Uint32(8) | b_idx)
-                                    ne_cnt += Int32(1)
-                            go_a = pk_it != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt < Int32(24))
-                        can1 = Uint32(cute.arch.vote_ballot_sync(used >> lane & Uint32(1) == Uint32(0) and my_adj & low & ~used != Uint32(0)))
-                        pk_it = peak & ~used
-                        go_b = pk_it != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt + Int32(2) <= Int32(28))
-                        while go_b:
-                            p_idx = warp_first_set_bit(pk_it)
-                            pk_it &= pk_it - Uint32(1)
-                            if used >> p_idx & Uint32(1) == Uint32(0):
-                                mc = Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & can1 & ~used
-                                while mc != Uint32(0):
-                                    m_idx = warp_first_set_bit(mc)
-                                    mc &= mc - Uint32(1)
-                                    bc = Uint32(cute.arch.shuffle_sync(my_adj, m_idx)) & low & ~used
-                                    if bc != Uint32(0):
-                                        b_idx = warp_first_set_bit(bc)
-                                        used |= Uint32(1) << p_idx | Uint32(1) << m_idx | Uint32(1) << b_idx
-                                        if lane == Uint32(0):
-                                            T0[ne_cnt] = Int32(p_idx << Uint32(8) | m_idx)
-                                            T0[ne_cnt + 1] = Int32(m_idx << Uint32(8) | b_idx)
-                                        ne_cnt += Int32(2)
-                                        mc = Uint32(0)
-                            go_b = pk_it != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt + Int32(2) <= Int32(28))
-                        if ne_cnt == Int32(0):
-                            nl = k_r_mask_all & ~(peak | low)
-                            can2 = Uint32(cute.arch.vote_ballot_sync(nl >> lane & Uint32(1) != Uint32(0) and my_adj & can1 != Uint32(0)))
-                            pk_it = Uint32(cute.arch.vote_ballot_sync(peak >> lane & Uint32(1) != Uint32(0) and my_adj & can2 != Uint32(0)))
-                            if pk_it != Uint32(0):
-                                p_idx = warp_first_set_bit(pk_it)
-                                m1 = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & can2)
-                                m2 = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, m1)) & can1)
-                                b_idx = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, m2)) & low)
-                                if lane == Uint32(0):
-                                    T0[0] = Int32(p_idx << Uint32(8) | m1)
-                                    T0[1] = Int32(m1 << Uint32(8) | m2)
-                                    T0[2] = Int32(m2 << Uint32(8) | b_idx)
-                                ne_cnt = Int32(3)
-                            elif cutlass.const_expr(cfg.pour > 0):
-                                can3 = Uint32(cute.arch.vote_ballot_sync(nl >> lane & Uint32(1) != Uint32(0) and my_adj & can2 & ~can1 != Uint32(0)))
-                                pk_it = Uint32(cute.arch.vote_ballot_sync(peak >> lane & Uint32(1) != Uint32(0) and my_adj & can3 != Uint32(0)))
-                                if pk_it != Uint32(0):
-                                    p_idx = warp_first_set_bit(pk_it)
-                                    m0 = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & can3)
-                                    m1 = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, m0)) & can2 & ~can1)
-                                    m2_m = Uint32(cute.arch.shuffle_sync(my_adj, m1)) & can1 & ~(Uint32(1) << m0)
-                                    if m2_m != Uint32(0):
-                                        m2 = warp_first_set_bit(m2_m)
-                                        b_m = Uint32(cute.arch.shuffle_sync(my_adj, m2)) & low
-                                        if b_m != Uint32(0):
-                                            b_idx = warp_first_set_bit(b_m)
-                                            if lane == Uint32(0):
-                                                T0[0] = Int32(p_idx << Uint32(8) | m0)
-                                                T0[1] = Int32(m0 << Uint32(8) | m1)
-                                                T0[2] = Int32(m1 << Uint32(8) | m2)
-                                                T0[3] = Int32(m2 << Uint32(8) | b_idx)
-                                            ne_cnt = Int32(4)
-                        bar_warp_sync()
-                    if go:
-                        go = ne_cnt != Int32(0)
-                    if go:
-                        tpk = _ldu32(plist, 64 + lane) if lane < Uint32(r) else Uint32(4294967295)
-                        owpk = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
-                        open_em0 = Uint32(0)
-                        for k in cutlass.range_constexpr(4):
-                            owk = owpk >> Uint32(8 * k) & Uint32(255)
-                            tk = tpk >> Uint32(8 * k) & Uint32(255)
-                            if owk > Uint32(0) and tk < Uint32(32):
-                                open_em0 |= Uint32(1) << tk
-                        wpk = owpk
-                        ei = Int32(0)
-                        while ei < ne_cnt:
-                            ed = Uint32(_ldi32(T0, ei))
-                            a_idx = ed >> Uint32(8)
-                            b_idx = ed & Uint32(255)
-                            b_open = Uint32(cute.arch.shuffle_sync(open_em0, b_idx))
-                            best_sc = Uint32(4294967295)
-                            for k in cutlass.range_constexpr(4):
-                                owk = owpk >> Uint32(8 * k) & Uint32(255)
-                                tk = tpk >> Uint32(8 * k) & Uint32(255)
-                                if owk > Uint32(0) and tk < Uint32(32) and (_ldu32(plist, 32 + Int32(tk)) >> b_idx & Uint32(1) != Uint32(0)):
-                                    sc = (Uint32(0) if owk == Uint32(1) else Uint32(1)) << Uint32(7) | (Uint32(0) if b_open >> tk & Uint32(1) != Uint32(0) else Uint32(1)) << Uint32(6) | tk
-                                    if sc < best_sc:
-                                        best_sc = sc
-                            ti_s = Uint32(cute.arch.shuffle_sync(best_sc, a_idx))
-                            if ti_s != Uint32(4294967295):
-                                ti = Int32(ti_s & Uint32(63))
-                                if lane == a_idx:
-                                    for k in cutlass.range_constexpr(4):
-                                        if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(ti):
-                                            wpk -= Uint32(1) << Uint32(8 * k)
-                                    my_b -= Int32(1)
-                                if lane == b_idx:
-                                    for k in cutlass.range_constexpr(4):
-                                        if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(ti):
-                                            wpk += Uint32(1) << Uint32(8 * k)
-                                    my_b += Int32(1)
-                            ei += Int32(1)
-                        Bk[lane] = wpk
-                        bar_warp_sync()
-                    go = go and _ldi32(s_warm, 0) > Int32(0)
-            if use_lpub != Uint32(0):
-                my_blk_r = Int32(cute.arch.shuffle_sync(my_b, rank))
-                if lane == Uint32(0):
-                    st_global_u32(signals + cfg.off_routed_pool_blocks // 4, Uint32(my_blk_r))
-            wpk_t = _ldu32(Bk, lane)
-            act_t = _ldi32(T, lane) + (Int32(1) if wpk_t & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_t >> Uint32(8) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_t >> Uint32(16) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk_t >> Uint32(24) != Uint32(0) else Int32(0))
-            T0[lane] = Int32(wb) * my_b + Int32(wa) * act_t + _ldi32(dk2, lane)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                                if ((tpk >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                                    atom_shared_or_u32(Bk + lane, wi << Uint32(8 * k))
+                            atom_shared_add_u32(cute.recast_ptr(T0 + lane, dtype=Uint32), wi)
+                        sync_aligned(192, 4)
+        elif warp == Uint32(6):
+            self._wait_local_rep_sums(signals, gen, rank, emask, lane)
+        sync_aligned(cfg.plan_threads, 1)
 
-    @cute.jit
-    def _lean_materialize(self, sm_base: cute.Pointer, signals: cute.Pointer, lane: Uint32, warp: Uint32, epoch: Uint32, use_lpub: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, s) = (cfg.ps, cfg.rs, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        plist = cute.recast_ptr(sm_base + smem['plist'], dtype=Uint32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        Bk = cute.recast_ptr(sm_base + smem['Bk'], dtype=Uint32)
-        csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
-        k_qb = cfg.qb
-        oq1 = signals + cfg.off_quota // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        os1 = signals + cfg.off_quota_start // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        lpub = use_lpub != Uint32(0)
-        for step in cutlass.range_constexpr(2):
-            i = Int32(step * 16) + Int32(warp)
-            if i < Int32(_ldu32(plist, 128)):
-                nb_be = _ldi32(csh, i)
-                if nb_be != Int32(0):
-                    tpk = _ldu32(plist, 64 + lane) if lane < Uint32(r) else Uint32(4294967295)
-                    wpk = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
+        # Phase C: Register-cached 1..7-hop bitmask BFS + 2-shuffle parallel apply in Warp 0.
+        if warp == Uint32(0):
+            k_r_mask = Uint32(0xffffffff) if r == 32 else Uint32((1 << r) - 1)
+            my_b = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
+            wpk = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
+            tpk = _ldu32(plist, Uint32(64) + lane) if lane < Uint32(r) else Uint32(0xffffffff)
+            t0 = tpk & Uint32(255)
+            t1 = (tpk >> Uint32(8)) & Uint32(255)
+            t2 = (tpk >> Uint32(16)) & Uint32(255)
+            t3 = tpk >> Uint32(24)
+            lb0 = _ldi32(s_nb, 0)
+            top0 = Int32(cute.arch.warp_redux_sync(my_b, 'max'))
+            if top0 > lb0:
+                cm0 = _ldu32(plist, Uint32(32) + t0) if t0 < Uint32(32) else Uint32(0)
+                cm1 = _ldu32(plist, Uint32(32) + t1) if t1 < Uint32(32) else Uint32(0)
+                cm2 = _ldu32(plist, Uint32(32) + t2) if t2 < Uint32(32) else Uint32(0)
+                cm3 = _ldu32(plist, Uint32(32) + t3) if t3 < Uint32(32) else Uint32(0)
+                hop_go = True
+                for _h_it in cutlass.range_constexpr(6):
+                    if hop_go:
+                        top_b = Int32(cute.arch.warp_redux_sync(my_b, 'max'))
+                        if top_b <= lb0:
+                            hop_go = False
+                        else:
+                            low = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and my_b <= top_b - Int32(2)))
+                            if low == Uint32(0):
+                                hop_go = False
+                            else:
+                                peak = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and my_b == top_b))
+                                my_adj = (
+                                    (cm0 if (wpk & Uint32(255)) != Uint32(0) else Uint32(0)) |
+                                    (cm1 if ((wpk >> Uint32(8)) & Uint32(255)) != Uint32(0) else Uint32(0)) |
+                                    (cm2 if ((wpk >> Uint32(16)) & Uint32(255)) != Uint32(0) else Uint32(0)) |
+                                    (cm3 if (wpk >> Uint32(24)) != Uint32(0) else Uint32(0))
+                                ) & ~(Uint32(1) << lane)
+                                used = Uint32(0)
+                                dst_me = Int32(-1)
+                                src_me = Int32(-1)
+                                moved = False
+
+                                # 1-hop matching
+                                pk_it = Uint32(cute.arch.vote_ballot_sync(
+                                    ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & low) != Uint32(0)))
+                                while pk_it != Uint32(0) and (low & ~used) != Uint32(0):
+                                    p_idx = warp_first_set_bit(pk_it)
+                                    pk_it &= pk_it - Uint32(1)
+                                    cd = Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & low & ~used
+                                    if cd != Uint32(0):
+                                        b_idx = warp_first_set_bit(cd)
+                                        used |= (Uint32(1) << p_idx) | (Uint32(1) << b_idx)
+                                        if lane == p_idx:
+                                            dst_me = Int32(b_idx)
+                                        if lane == b_idx:
+                                            src_me = Int32(p_idx)
+                                        moved = True
+
+                                # 2-hop matching
+                                nl = k_r_mask & ~(peak | low)
+                                can1 = Uint32(cute.arch.vote_ballot_sync(
+                                    (((nl & ~used) >> lane) & Uint32(1)) != Uint32(0) and
+                                    (my_adj & low & ~used) != Uint32(0)))
+                                pk_it = Uint32(cute.arch.vote_ballot_sync(
+                                    (((peak & ~used) >> lane) & Uint32(1)) != Uint32(0) and
+                                    (my_adj & can1) != Uint32(0)))
+                                while pk_it != Uint32(0) and (low & ~used) != Uint32(0):
+                                    p_idx = warp_first_set_bit(pk_it)
+                                    pk_it &= pk_it - Uint32(1)
+                                    mc = Uint32(cute.arch.shuffle_sync(my_adj, p_idx)) & can1 & ~used
+                                    done_m = False
+                                    while mc != Uint32(0) and not done_m:
+                                        m_idx = warp_first_set_bit(mc)
+                                        mc &= mc - Uint32(1)
+                                        bc = Uint32(cute.arch.shuffle_sync(my_adj, m_idx)) & low & ~used
+                                        if bc != Uint32(0):
+                                            b_idx = warp_first_set_bit(bc)
+                                            used |= (Uint32(1) << p_idx) | (Uint32(1) << m_idx) | (Uint32(1) << b_idx)
+                                            if lane == p_idx:
+                                                dst_me = Int32(m_idx)
+                                            if lane == m_idx:
+                                                src_me = Int32(p_idx)
+                                                dst_me = Int32(b_idx)
+                                            if lane == b_idx:
+                                                src_me = Int32(m_idx)
+                                            moved = True
+                                            done_m = True
+
+                                # Shortest-path 3..7-hop BFS fallback when 1..2-hop matching found no path.
+                                if not moved:
+                                    l0 = low
+                                    l1 = Uint32(cute.arch.vote_ballot_sync(
+                                        ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l0) != Uint32(0)))
+                                    l2 = Uint32(0)
+                                    l3 = Uint32(0)
+                                    l4 = Uint32(0)
+                                    l5 = Uint32(0)
+                                    l6 = Uint32(0)
+                                    reach = l0 | l1
+                                    hit_d = Int32(-1)
+                                    hit_pk = Uint32(0)
+                                    bfs_go = l1 != Uint32(0)
+                                    if bfs_go:
+                                        l2 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l1) != Uint32(0))) & ~reach
+                                        reach |= l2
+                                        hp2 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l2) != Uint32(0)))
+                                        if hp2 != Uint32(0):
+                                            hit_d = Int32(2)
+                                            hit_pk = hp2
+                                            bfs_go = False
+                                        elif l2 == Uint32(0):
+                                            bfs_go = False
+                                    if bfs_go:
+                                        l3 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l2) != Uint32(0))) & ~reach
+                                        reach |= l3
+                                        hp3 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l3) != Uint32(0)))
+                                        if hp3 != Uint32(0):
+                                            hit_d = Int32(3)
+                                            hit_pk = hp3
+                                            bfs_go = False
+                                        elif l3 == Uint32(0):
+                                            bfs_go = False
+                                    if bfs_go:
+                                        l4 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l3) != Uint32(0))) & ~reach
+                                        reach |= l4
+                                        hp4 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l4) != Uint32(0)))
+                                        if hp4 != Uint32(0):
+                                            hit_d = Int32(4)
+                                            hit_pk = hp4
+                                            bfs_go = False
+                                        elif l4 == Uint32(0):
+                                            bfs_go = False
+                                    if bfs_go:
+                                        l5 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l4) != Uint32(0))) & ~reach
+                                        reach |= l5
+                                        hp5 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l5) != Uint32(0)))
+                                        if hp5 != Uint32(0):
+                                            hit_d = Int32(5)
+                                            hit_pk = hp5
+                                            bfs_go = False
+                                        elif l5 == Uint32(0):
+                                            bfs_go = False
+                                    if bfs_go:
+                                        l6 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((nl >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l5) != Uint32(0))) & ~reach
+                                        hp6 = Uint32(cute.arch.vote_ballot_sync(
+                                            ((peak >> lane) & Uint32(1)) != Uint32(0) and (my_adj & l6) != Uint32(0)))
+                                        if hp6 != Uint32(0):
+                                            hit_d = Int32(6)
+                                            hit_pk = hp6
+                                    if hit_d >= Int32(2):
+                                        cur = warp_first_set_bit(hit_pk)
+                                        for s_lvl, lvl_m in ((6, l6), (5, l5), (4, l4), (3, l3), (2, l2), (1, l1), (0, l0)):
+                                            if Int32(s_lvl) <= hit_d:
+                                                nxt = warp_first_set_bit(Uint32(cute.arch.shuffle_sync(my_adj, cur)) & lvl_m)
+                                                if lane == cur:
+                                                    dst_me = Int32(nxt)
+                                                if lane == nxt:
+                                                    src_me = Int32(cur)
+                                                cur = nxt
+                                        moved = True
+
+                                if not moved:
+                                    hop_go = False
+                                else:
+                                    # Apply all vertex-disjoint matched edges in one parallel step via 2 shuffles.
+                                    open_em0 = (
+                                        ((Uint32(1) << t0) if (t0 < Uint32(32) and (wpk & Uint32(255)) > Uint32(0)) else Uint32(0)) |
+                                        ((Uint32(1) << t1) if (t1 < Uint32(32) and ((wpk >> Uint32(8)) & Uint32(255)) > Uint32(0)) else Uint32(0)) |
+                                        ((Uint32(1) << t2) if (t2 < Uint32(32) and ((wpk >> Uint32(16)) & Uint32(255)) > Uint32(0)) else Uint32(0)) |
+                                        ((Uint32(1) << t3) if (t3 < Uint32(32) and (wpk >> Uint32(24)) > Uint32(0)) else Uint32(0))
+                                    )
+                                    b_open = Uint32(cute.arch.shuffle_sync(
+                                        open_em0, Uint32(dst_me) if dst_me >= Int32(0) else Uint32(0)))
+                                    my_ti = Uint32(0xffffffff)
+                                    if dst_me >= Int32(0):
+                                        b_u = Uint32(dst_me)
+                                        best_sc = Uint32(0xffffffff)
+                                        ow0 = wpk & Uint32(255)
+                                        ow1 = (wpk >> Uint32(8)) & Uint32(255)
+                                        ow2 = (wpk >> Uint32(16)) & Uint32(255)
+                                        ow3 = wpk >> Uint32(24)
+                                        if ow0 > Uint32(0) and t0 < Uint32(32) and ((cm0 >> b_u) & Uint32(1)) != Uint32(0):
+                                            sc0 = ((Uint32(0) if ow0 == Uint32(1) else Uint32(1)) << Uint32(7)) | \
+                                                  ((Uint32(0) if ((b_open >> t0) & Uint32(1)) != Uint32(0) else Uint32(1)) << Uint32(6)) | t0
+                                            if sc0 < best_sc:
+                                                best_sc = sc0
+                                        if ow1 > Uint32(0) and t1 < Uint32(32) and ((cm1 >> b_u) & Uint32(1)) != Uint32(0):
+                                            sc1 = ((Uint32(0) if ow1 == Uint32(1) else Uint32(1)) << Uint32(7)) | \
+                                                  ((Uint32(0) if ((b_open >> t1) & Uint32(1)) != Uint32(0) else Uint32(1)) << Uint32(6)) | t1
+                                            if sc1 < best_sc:
+                                                best_sc = sc1
+                                        if ow2 > Uint32(0) and t2 < Uint32(32) and ((cm2 >> b_u) & Uint32(1)) != Uint32(0):
+                                            sc2 = ((Uint32(0) if ow2 == Uint32(1) else Uint32(1)) << Uint32(7)) | \
+                                                  ((Uint32(0) if ((b_open >> t2) & Uint32(1)) != Uint32(0) else Uint32(1)) << Uint32(6)) | t2
+                                            if sc2 < best_sc:
+                                                best_sc = sc2
+                                        if ow3 > Uint32(0) and t3 < Uint32(32) and ((cm3 >> b_u) & Uint32(1)) != Uint32(0):
+                                            sc3 = ((Uint32(0) if ow3 == Uint32(1) else Uint32(1)) << Uint32(7)) | \
+                                                  ((Uint32(0) if ((b_open >> t3) & Uint32(1)) != Uint32(0) else Uint32(1)) << Uint32(6)) | t3
+                                            if sc3 < best_sc:
+                                                best_sc = sc3
+                                        if best_sc != Uint32(0xffffffff):
+                                            my_ti = best_sc & Uint32(63)
+                                            if t0 == my_ti:
+                                                wpk -= Uint32(1)
+                                            elif t1 == my_ti:
+                                                wpk -= Uint32(1) << Uint32(8)
+                                            elif t2 == my_ti:
+                                                wpk -= Uint32(1) << Uint32(16)
+                                            elif t3 == my_ti:
+                                                wpk -= Uint32(1) << Uint32(24)
+                                            my_b -= Int32(1)
+                                    recv_ti = Uint32(cute.arch.shuffle_sync(
+                                        my_ti, Uint32(src_me) if src_me >= Int32(0) else Uint32(0)))
+                                    if src_me >= Int32(0) and recv_ti < Uint32(32):
+                                        if t0 == recv_ti:
+                                            wpk += Uint32(1)
+                                        elif t1 == recv_ti:
+                                            wpk += Uint32(1) << Uint32(8)
+                                        elif t2 == recv_ti:
+                                            wpk += Uint32(1) << Uint32(16)
+                                        elif t3 == recv_ti:
+                                            wpk += Uint32(1) << Uint32(24)
+                                        my_b += Int32(1)
+            if lane < Uint32(r):
+                Bk[lane] = wpk
+                T0[lane] = my_b
+        sync_aligned(cfg.plan_threads, 1)
+
+        # Phase D: Critical-path local quota & start publication (warps 0..3) -> immediate plan_ready release.
+        if warp < Uint32(4):
+            tpk_self = _ldu32(plist, Uint32(64) + rank)
+            i_self = (tpk_self >> (Uint32(8) * warp)) & Uint32(255)
+            rep_blk_local = Int32(0)
+            gs_self = rank * Uint32(s) + Uint32(s - 4) + warp
+            if i_self < Uint32(32):
+                nb_i = _ldi32(csh, i_self)
+                if nb_i == Int32(0):
+                    if lane == Uint32(0):
+                        oq[gs_self] = Uint32(0)
+                        os_[gs_self] = Uint32(0)
+                else:
+                    tpk_l = _ldu32(plist, Uint32(64) + lane) if lane < Uint32(r) else Uint32(0xffffffff)
+                    wpk_l = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
                     wi = Int32(0)
-                    k_loc = Int32(-1)
                     for k in cutlass.range_constexpr(4):
-                        if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(i):
-                            wi = Int32(wpk >> Uint32(8 * k) & Uint32(255))
-                            k_loc = Int32(k)
-                    r_max = Uint32(cute.arch.warp_redux_sync(_ldi32(T0, lane) << Int32(5) | Int32(lane) if wi > Int32(0) else Int32(0), 'max')) & Uint32(31)
-                    ne_tot = Int32(_ldu32(counts, _ldu32(plist, i)))
-                    rem_t = ne_tot - ((nb_be >> Int32(16)) - Int32(1)) * Int32(bm)
-                    qv = ((wi - Int32(1)) * Int32(bm) + rem_t if lane == r_max else wi * Int32(bm)) if wi > Int32(0) else Int32(0)
+                        if ((tpk_l >> Uint32(8 * k)) & Uint32(255)) == i_self:
+                            wi = Int32((wpk_l >> Uint32(8 * k)) & Uint32(255))
+                    rk = ((Uint32(_ldi32(T0, lane)) << Uint32(5)) | lane) if wi > Int32(0) else Uint32(0)
+                    r_max = Uint32(cute.arch.warp_redux_sync(rk, 'max')) & Uint32(31)
+                    ne_tot = _ldi32(oadd, i_self)
+                    rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                    qv = (((wi - Int32(1)) * bm + rem_t) if lane == r_max else (wi * bm)) if wi > Int32(0) else Int32(0)
                     pfx_q = qv
                     for d in (1, 2, 4, 8, 16):
                         up = Int32(cute.arch.shuffle_sync_up(pfx_q, offset=d, mask=-1, mask_and_clamp=0))
                         if lane >= Uint32(d):
                             pfx_q += up
-                    if lane < Uint32(r) and k_loc >= Int32(0):
+                    if lane == rank:
+                        oq[gs_self] = Uint32(qv)
+                        os_[gs_self] = Uint32(pfx_q - qv)
+                        if qv > Int32(0):
+                            rep_blk_local = (qv + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+            elif lane == Uint32(0) and Int32(s - 4) + Int32(warp) >= _ldi32(din2, rank):
+                oq[gs_self] = Uint32(0)
+                os_[gs_self] = Uint32(0)
+            if cutlass.const_expr(cfg.auto_bm):
+                if lane == rank and rep_blk_local > Int32(0):
+                    atom_shared_add_u32(cute.recast_ptr(s_prev, dtype=Uint32), Uint32(rep_blk_local))
+                sync_aligned(128, 3)
+            else:
+                sync_aligned(128, 3)
+            if tid == Uint32(0):
+                my_blocks = _ldu32(cute.recast_ptr(s_prev, dtype=Uint32), 0)
+                if not cutlass.const_expr(cfg.auto_bm):
+                    my_blocks = _ldu32(cute.recast_ptr(T0 + rank, dtype=Uint32), 0)
+                st_global_u32(signals + cfg.off_routed_pool_blocks // 4, my_blocks)
+                fence_gpu()
+                st_release_gpu_u32(signals + cfg.off_plan_ready // 4, epoch + Uint32(1))
+
+        # Off-critical-path tail: dynamic copy masks + fixed & non-local quotas (on every rank for host readers).
+        gs_f = tid
+        while gs_f < Uint32(p):
+            hr_f = gs_f // Uint32(s)
+            hl_f = gs_f % Uint32(s)
+            if Int32(hl_f) < _ldi32(din2, hr_f):
+                oq[gs_f] = _ldu32(counts, _ldi32(phy, gs_f))
+                os_[gs_f] = Uint32(0)
+            elif hr_f != rank:
+                tpk_f = _ldu32(plist, Uint32(64) + hr_f)
+                kl_f = Int32(hl_f) - Int32(s - 4)
+                if kl_f < Int32(0) or ((tpk_f >> Uint32(8 * kl_f)) & Uint32(255)) >= Uint32(32):
+                    oq[gs_f] = Uint32(0)
+                    os_[gs_f] = Uint32(0)
+            gs_f += Uint32(cfg.plan_threads)
+        dyn_cm = signals + cfg.off_dyn_copymask // 4 + gen * Uint32(cfg.es)
+        if cutlass.const_expr(cfg.emit_dyn_copymask):
+            e_i = tid
+            while e_i < Uint32(cfg.es):
+                cm_e = ld_global_u32(meta + cfg.off_copymask + e_i)
+                if Uint32(cute.arch.popc(cm_e)) <= Uint32(1):
+                    dyn_cm[e_i] = cm_e
+                e_i += Uint32(cfg.plan_threads)
+
+        table_u32 = signals + cfg.off_eco_counts // 4 + gen * Uint32(cfg.rs * cfg.cnt_row_words)
+        for step in cutlass.range_constexpr(2):
+            i = Int32(step * 16) + Int32(warp)
+            if i < k_rep_tot:
+                e_rep = _ldu32(plist, i)
+                nb_i = _ldi32(csh, i)
+                tpk_l = _ldu32(plist, Uint32(64) + lane) if lane < Uint32(r) else Uint32(0xffffffff)
+                k_loc = Int32(-1)
+                for k in cutlass.range_constexpr(4):
+                    if ((tpk_l >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                        k_loc = Int32(k)
+                if nb_i == Int32(0):
+                    if cutlass.const_expr(cfg.emit_dyn_copymask):
+                        if lane == Uint32(0):
+                            dyn_cm[e_rep] = Uint32(0)
+                    if lane < Uint32(r) and lane != rank and k_loc >= Int32(0):
                         gs = lane * Uint32(s) + Uint32(s - 4) + Uint32(k_loc)
-                        if lpub:
-                            oq1[gs] = Uint32(qv)
-                            os1[gs] = Uint32(pfx_q - qv)
-                        elif wi > Int32(0):
-                            q[gs] = qv
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                        oq[gs] = Uint32(0)
+                        os_[gs] = Uint32(0)
+                else:
+                    wpk_l = _ldu32(Bk, lane) if lane < Uint32(r) else Uint32(0)
+                    wi = Int32((wpk_l >> Uint32(8 * k_loc)) & Uint32(255)) if k_loc >= Int32(0) else Int32(0)
+                    rk = ((Uint32(_ldi32(T0, lane)) << Uint32(5)) | lane) if wi > Int32(0) else Uint32(0)
+                    r_max = Uint32(cute.arch.warp_redux_sync(rk, 'max')) & Uint32(31)
+                    ne_tot = _ldi32(oadd, i)
+                    rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                    qv = (((wi - Int32(1)) * bm + rem_t) if lane == r_max else (wi * bm)) if wi > Int32(0) else Int32(0)
+                    pfx_q = qv
+                    for d in (1, 2, 4, 8, 16):
+                        up = Int32(cute.arch.shuffle_sync_up(pfx_q, offset=d, mask=-1, mask_and_clamp=0))
+                        if lane >= Uint32(d):
+                            pfx_q += up
+                    s0 = Uint32(pfx_q - qv)
+                    if cutlass.const_expr(cfg.emit_dyn_copymask):
+                        c_lane = self._unpack_rank_count(table_u32, lane, e_rep) if lane < Uint32(r) else Uint32(0)
+                        lo_me = Uint32(cute.arch.warp_redux_sync(Int32(c_lane if lane < rank else Uint32(0)), 'add'))
+                        c_me = Uint32(cute.arch.shuffle_sync(c_lane, rank))
+                        hi_me = lo_me + c_me
+                        s1 = Uint32(pfx_q)
+                        amask = Uint32(cute.arch.vote_ballot_sync(
+                            c_me > Uint32(0) and qv > Int32(0) and s0 < hi_me and s1 > lo_me))
+                        if lane == Uint32(0):
+                            dyn_cm[e_rep] = amask
+                    if lane < Uint32(r) and lane != rank and k_loc >= Int32(0):
+                        gs = lane * Uint32(s) + Uint32(s - 4) + Uint32(k_loc)
+                        oq[gs] = Uint32(qv)
+                        os_[gs] = s0
+        sync_aligned(cfg.plan_threads, 1)
 
     @cute.jit
-    def _lean_ep64(self, sm_base: cute.Pointer, signals: cute.Pointer, rank: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32) -> None:
-        """EP64 (`32 < R <= 64`) 2-warp register lean fast path.
-
-        `plist` staging: `[0..31]=lean_e`, `[32..95]=rmask64(lo,hi)`, `[96..159]=tail_pk[64]`,
-        `[160..223]=rdeg[64]`, `[224]=K_rep`. Rank pairs sync through dedicated barriers 4..11
-        (64 threads each), so one waterfill/repair/publication round spans two warps.
-        """
+    def _solve_and_publish_lean64(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer,
+                                  rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32,
+                                  epoch: Uint32, gen: Uint32, bm: Int32) -> None:
+        """Single-warp `lo/hi` (`32 < R <= 64`) Lean register path with zero `pair_sync` barriers."""
         cfg = self.cfg
-        (p, r, s) = (cfg.ps, cfg.rs, cfg.s)
-        (bm, wb, wa) = (cfg.block_m, cfg.wb, cfg.wa)
+        p, r, s = cfg.ps, cfg.rs, cfg.s
         smem = cfg.smem
         counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
         phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
         plist = cute.recast_ptr(sm_base + smem['plist'], dtype=Uint32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
+        emask = cute.recast_ptr(sm_base + smem['emask'], dtype=Uint32)
         T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
         Bk = cute.recast_ptr(sm_base + smem['Bk'], dtype=Uint32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Uint32)
-        dr2 = cute.recast_ptr(sm_base + smem['dr2'], dtype=Uint32)
-        ds1b = cute.recast_ptr(sm_base + smem['ds1b'], dtype=Int32)
-        ogids = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        s_ns = cute.recast_ptr(sm_base + smem['s_ns'], dtype=Int32)
-        s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
-        s_prev = cute.recast_ptr(sm_base + smem['s_prev'], dtype=Int32)
         din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
         csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
         oadd = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
-        k_qb = cfg.qb
-        oq0 = signals + cfg.off_quota // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        os0 = signals + cfg.off_quota_start // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
+        s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
+        s_warm = cute.recast_ptr(sm_base + smem['s_warm'], dtype=Int32)
+        s_prev = cute.recast_ptr(sm_base + smem['s_prev'], dtype=Int32)
+        oq = signals + cfg.off_quota // 4 + gen * Uint32(cfg.qb)
+        os_ = signals + cfg.off_quota_start // 4 + gen * Uint32(cfg.qb)
 
-        def pair_sync(pid: Uint32) -> None:
-            bar_warp_sync()
-            sync_aligned(64, 4 + pid)
-
-        # Phase A: per-rank fixed loads over 8-lane rank groups (`hr = (warp << 2) | (lane >> 3)`).
-        hr = warp << Uint32(2) | lane >> Uint32(3)
-        hloc0 = lane & Uint32(7)
+        # Phase A: fixed-slot base loads in SMEM/registers only (8 lanes per rank).
+        hr = (warp << Uint32(2)) | (lane >> Uint32(3))
+        loc0 = lane & Uint32(7)
         hb = Int32(0)
-        ha = Int32(0)
-        ht = Int32(0)
+        hb_local = Int32(0)
         if hr < Uint32(r):
-            hloc = hloc0
+            hloc = loc0
             while hloc < Uint32(s):
                 gs = hr * Uint32(s) + hloc
                 is_fx = Int32(hloc) < _ldi32(din2, hr)
-                qs0 = Int32(0)
-                if is_fx:
-                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs)))
-                q[gs] = qs0
-                oq0[gs] = Uint32(qs0)
-                os0[gs] = Uint32(0)
-                hb += (qs0 + Int32(bm - 1)) // Int32(bm) if qs0 > Int32(0) else Int32(0)
-                ha += Int32(1) if qs0 > Int32(0) else Int32(0)
-                ht += qs0
+                qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                if is_fx and hr == rank and qs0 > Int32(0):
+                    hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                if qs0 > Int32(0):
+                    hb += (qs0 + bm - Int32(1)) // bm
                 hloc += Uint32(8)
         for off in (4, 2, 1):
             hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
-            ha += Int32(cute.arch.shuffle_sync_bfly(ha, offset=off, mask=-1, mask_and_clamp=31))
-            ht += Int32(cute.arch.shuffle_sync_bfly(ht, offset=off, mask=-1, mask_and_clamp=31))
-        if hr < Uint32(r) and hloc0 == Uint32(0):
+            if cutlass.const_expr(cfg.auto_bm):
+                hb_local += Int32(cute.arch.shuffle_sync_bfly(hb_local, offset=off, mask=-1, mask_and_clamp=31))
+        if hr < Uint32(r) and loc0 == Uint32(0):
             T0[hr] = hb
-            T[hr] = ha
-            dk2[hr] = ht
             Bk[hr] = Uint32(0)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+            if hr == rank:
+                s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
         if warp == Uint32(0):
-            b0 = _ldi32(T0, lane) if lane < Uint32(r) else Int32(0)
-            b1 = _ldi32(T0, lane + Uint32(32)) if lane + Uint32(32) < Uint32(r) else Int32(0)
-            fm0 = max(Int32(cute.arch.warp_redux_sync(b0, 'max')), Int32(cute.arch.warp_redux_sync(b1, 'max')))
-            fs0 = Int32(cute.arch.warp_redux_sync(b0 + b1, 'add'))
-            ne_l = Uint32(0)
-            if lane < _ldu32(plist, cfg.lean_words):
-                ne_l = _ldu32(counts, _ldu32(plist, lane))
-            nb_l = Uint32(0)
-            if ne_l > Uint32(0):
-                nb_l = (ne_l + Uint32(bm - 1)) // Uint32(bm)
+            if lane + Uint32(32) >= Uint32(r):
+                T0[lane + Uint32(32)] = Int32(0)
+                Bk[lane + Uint32(32)] = Uint32(0)
+            k_rep_tot = _ldu32(plist, cfg.lean_words)
+            ne_l = _ldu32(counts, _ldu32(plist, lane)) if lane < k_rep_tot else Uint32(0)
+            nb_l = (ne_l + Uint32(bm - 1)) // Uint32(bm) if ne_l > Uint32(0) else Uint32(0)
             rs0 = Int32(cute.arch.warp_redux_sync(Int32(nb_l), 'add'))
             if lane == Uint32(0):
-                s_ns[0] = fm0
-                s_nb[0] = max(fm0, (fs0 + rs0 + Int32(r - 1)) // Int32(r))
-            be_l = Uint32(0)
-            if nb_l > Uint32(0):
-                be_l = fast_udiv_u32(ne_l, nb_l)
-            csh[lane] = Int32(nb_l << Uint32(16) | be_l)
-            oadd[lane] = Int32(ne_l) - Int32(be_l * nb_l)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                s_warm[0] = rs0
+            csh[lane] = Int32(nb_l)
+            oadd[lane] = Int32(ne_l)
+        sync_aligned(cfg.plan_threads, 1)
 
-        # Phase B: 8 x 2-warp parallel pair-pour waterfill over 64 ranks (<= 4 steps, barriers 4..11).
-        epair = warp >> Uint32(1)
-        half = warp & Uint32(1)
-        r64 = half << Uint32(5) | lane
+        r0 = lane
+        r1 = lane + Uint32(32)
         k_rep_tot = Int32(_ldu32(plist, cfg.lean_words))
-        for step in cutlass.range_constexpr(4):
-            i = Int32(step * 8) + Int32(epair)
-            if i < k_rep_tot:
-                nb_be = _ldi32(csh, i)
-                if nb_be != Int32(0):
-                    tpk = _ldu32(plist, 96 + r64) if r64 < Uint32(r) else Uint32(4294967295)
-                    rem_d = Uint32(0)
-                    for k in cutlass.range_constexpr(4):
-                        tk = tpk >> Uint32(8 * k) & Uint32(255)
-                        if tk < Uint32(32) and Int32(tk) > i:
-                            rem_d += Uint32(1)
-                    rmask_h = _ldu32(plist, Uint32(32) + Uint32(Int32(2) * i) + half)
-                    has = r64 < Uint32(r) and rmask_h >> lane & Uint32(1) != Uint32(0)
-                    snap_b = _ldi32(T0, r64) if r64 < Uint32(r) else Int32(0)
-                    lb_p4 = _ldi32(s_nb, 0)
-                    wi = Uint32(0)
-                    rem_u = nb_be >> Int32(16)
-                    while rem_u > Int32(0):
-                        cb = snap_b + Int32(wi)
-                        cand = Uint32(cb) << Uint32(12) | rem_d << Uint32(6) | r64 if has else Uint32(4294967295)
-                        cmin = Uint32(cute.arch.warp_redux_sync(cand, 'umin'))
-                        if lane == Uint32(0):
-                            de1[epair * Uint32(2) + half] = cmin
-                        pair_sync(epair)
-                        c0 = _ldu32(de1, epair * Uint32(2))
-                        c1 = _ldu32(de1, epair * Uint32(2) + Uint32(1))
-                        gmin = min(c0, c1)
-                        win = gmin & Uint32(63)
-                        cb_w = Int32(gmin >> Uint32(12))
-                        if r64 == win:
-                            dr2[epair] = wi
-                        pair_sync(epair)
-                        wi_w = Int32(_ldu32(dr2, epair))
-                        take = Int32(2) if rem_u >= Int32(2) and wi_w == Int32(0) and cb_w + Int32(2) <= lb_p4 else Int32(1)
-                        if r64 == win:
-                            wi += Uint32(take)
-                        rem_u -= take
-                    if wi > Uint32(0):
-                        for k in cutlass.range_constexpr(4):
-                            if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(i):
-                                atom_shared_or_u32(Bk + r64, wi << Uint32(8 * k))
-                        atom_shared_add_u32(cute.recast_ptr(T0 + r64, dtype=Uint32), wi)
-                        atom_shared_add_u32(cute.recast_ptr(dk2 + r64, dtype=Uint32), wi * (Uint32(nb_be) & Uint32(65535)))
-            bar_warp_sync()
-            sync_aligned(512, 1)
 
-        # Phase C: 2-warp (64-rank) 1-hop direct peak-to-low repair + `routed_pool_blocks` + tail-shed cost.
-        if warp < Uint32(2):
-            my_b = _ldi32(T0, r64) if r64 < Uint32(r) else Int32(0)
-            wpk = _ldu32(Bk, r64) if r64 < Uint32(r) else Uint32(0)
-            tpk = _ldu32(plist, 96 + r64) if r64 < Uint32(r) else Uint32(4294967295)
-            sum_h = Int32(cute.arch.warp_redux_sync(my_b, 'add'))
-            if lane == Uint32(0):
-                de1[warp] = Uint32(sum_h)
-            pair_sync(Uint32(0))
-            lb0 = max(_ldi32(s_ns, 0), (Int32(_ldu32(de1, 0)) + Int32(_ldu32(de1, 1)) + Int32(r - 1)) // Int32(r))
-            low64 = Uint64(0)
-            pk64 = Uint64(0)
-            ne_cnt = Int32(0)
-            r_it = Int32(0)
-            r_go = True
-            while r_it < Int32(4) and r_go:
-                top_h = Int32(cute.arch.warp_redux_sync(my_b, 'max'))
-                if lane == Uint32(0):
-                    de1[warp] = Uint32(top_h)
-                pair_sync(Uint32(0))
-                top_b = max(Int32(_ldu32(de1, 0)), Int32(_ldu32(de1, 1)))
-                r_go = top_b > lb0
-                if r_go:
-                    low_h = Uint32(cute.arch.vote_ballot_sync(r64 < Uint32(r) and my_b <= top_b - Int32(2)))
-                    pk_h = Uint32(cute.arch.vote_ballot_sync(r64 < Uint32(r) and my_b == top_b))
-                    if lane == Uint32(0):
-                        de1[Uint32(2) + warp] = low_h
-                        de1[Uint32(4) + warp] = pk_h
-                    pair_sync(Uint32(0))
-                    low64 = Uint64(_ldu32(de1, 3)) << Uint64(32) | Uint64(_ldu32(de1, 2))
-                    pk64 = Uint64(_ldu32(de1, 5)) << Uint64(32) | Uint64(_ldu32(de1, 4))
-                    r_go = low64 != Uint64(0)
-                if r_go:
-                    adj64 = Uint64(0)
-                    if r64 < Uint32(r):
-                        for k in cutlass.range_constexpr(4):
-                            tk = tpk >> Uint32(8 * k) & Uint32(255)
-                            if wpk >> Uint32(8 * k) & Uint32(255) > Uint32(0) and tk < Uint32(32):
-                                adj64 |= Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk + Uint32(1))) << Uint64(32) | Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk))
-                        adj64 &= ~(Uint64(1) << Uint64(r64))
-                    ogids[r64] = adj64
-                    pair_sync(Uint32(0))
-                    if warp == Uint32(0) and lane == Uint32(0):
-                        used = Uint64(0)
-                        pit = pk64
-                        ne_cnt = Int32(0)
-                        while pit != Uint64(0) and low64 & ~used != Uint64(0) and ne_cnt < Int32(24):
-                            p_bit = ffsll_minus1(pit)
-                            pit &= pit - Uint64(1)
-                            cd = _ldu64(ogids, p_bit) & low64 & ~used
-                            if cd != Uint64(0):
-                                b_bit = ffsll_minus1(cd)
-                                used |= Uint64(1) << Uint64(p_bit) | Uint64(1) << Uint64(b_bit)
-                                dr2[ne_cnt] = p_bit << Uint32(8) | b_bit
-                                ne_cnt += Int32(1)
-                        s_prev[0] = ne_cnt
-                    pair_sync(Uint32(0))
-                    ne_cnt = _ldi32(s_prev, 0)
-                    r_go = ne_cnt != Int32(0)
-                if r_go:
-                    e_i = Int32(0)
-                    while e_i < ne_cnt:
-                        ab = _ldu32(dr2, e_i)
-                        a_idx = ab >> Uint32(8)
-                        b_idx = ab & Uint32(255)
-                        if r64 == a_idx:
-                            best_sc = Uint32(4294967295)
-                            for k in cutlass.range_constexpr(4):
-                                tk = tpk >> Uint32(8 * k) & Uint32(255)
-                                owk = wpk >> Uint32(8 * k) & Uint32(255)
-                                if owk > Uint32(0) and tk < Uint32(32):
-                                    bm_w = _ldu32(plist, Uint32(32) + Uint32(2) * tk + (b_idx >> Uint32(5)))
-                                    if bm_w >> (b_idx & Uint32(31)) & Uint32(1) != Uint32(0):
-                                        sc = (Uint32(0) if owk == Uint32(1) else Uint32(1)) << Uint32(6) | tk
-                                        if sc < best_sc:
-                                            best_sc = sc
-                            de1[Uint32(6)] = best_sc
-                            if best_sc != Uint32(4294967295):
-                                ti = best_sc & Uint32(31)
+        # Phase B & C: 8-warp single-warp (r0, r1) waterfill + Warp-0 1-hop repair + Warp-8 acquire.
+        if warp < Uint32(8):
+            b0_f = _ldi32(T0, r0)
+            b1_f = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+            fm0 = Int32(cute.arch.warp_redux_sync(max(b0_f, b1_f), 'max'))
+            fs0 = Int32(cute.arch.warp_redux_sync(b0_f + b1_f, 'add'))
+            lb_true = max(fm0, (fs0 + _ldi32(s_warm, 0) + Int32(r - 1)) // Int32(r))
+            if warp == Uint32(0) and lane == Uint32(0):
+                s_nb[0] = lb_true
+            if _ldi32(s_warm, 0) > Int32(0):
+                tpk0 = _ldu32(plist, Uint32(96) + r0) if r0 < Uint32(r) else Uint32(0xffffffff)
+                tpk1 = _ldu32(plist, Uint32(96) + r1) if r1 < Uint32(r) else Uint32(0xffffffff)
+                for step in cutlass.range_constexpr(4):
+                    if step * 8 < k_rep_tot:
+                        snap_b0 = _ldi32(T0, r0)
+                        snap_b1 = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+                        i = Int32(step * 8) + Int32(warp)
+                        w0 = Uint32(0)
+                        w1 = Uint32(0)
+                        nb = Int32(0)
+                        if i < k_rep_tot:
+                            nb = _ldi32(csh, i)
+                            if nb > Int32(0):
+                                rd0 = Uint32(0)
+                                rd1 = Uint32(0)
                                 for k in cutlass.range_constexpr(4):
-                                    if tpk >> Uint32(8 * k) & Uint32(255) == ti:
-                                        wpk -= Uint32(1) << Uint32(8 * k)
-                                my_b -= Int32(1)
-                        pair_sync(Uint32(0))
-                        ti_s = _ldu32(de1, Uint32(6))
-                        if ti_s != Uint32(4294967295) and r64 == b_idx:
-                            ti = ti_s & Uint32(31)
+                                    tk0 = (tpk0 >> Uint32(8 * k)) & Uint32(255)
+                                    tk1 = (tpk1 >> Uint32(8 * k)) & Uint32(255)
+                                    if tk0 < Uint32(32) and Int32(tk0) > i:
+                                        rd0 += Uint32(1)
+                                    if tk1 < Uint32(32) and Int32(tk1) > i:
+                                        rd1 += Uint32(1)
+                                rm_lo = _ldu32(plist, Uint32(32) + Uint32(2 * i))
+                                rm_hi = _ldu32(plist, Uint32(32) + Uint32(2 * i + 1))
+                                has0 = r0 < Uint32(r) and ((rm_lo >> lane) & Uint32(1)) != Uint32(0)
+                                has1 = r1 < Uint32(r) and ((rm_hi >> lane) & Uint32(1)) != Uint32(0)
+                                rem_u = nb
+                                while rem_u > Int32(0):
+                                    cb0 = snap_b0 + Int32(w0)
+                                    cb1 = snap_b1 + Int32(w1)
+                                    op0 = Uint32(0) if w0 > Uint32(0) else Uint32(1)
+                                    op1 = Uint32(0) if w1 > Uint32(0) else Uint32(1)
+                                    c0 = ((Uint32(min(32767, max(0, cb0))) << Uint32(11)) | (op0 << Uint32(10)) |
+                                          (rd0 << Uint32(6)) | r0) if has0 else Uint32(0xffffffff)
+                                    c1 = ((Uint32(min(32767, max(0, cb1))) << Uint32(11)) | (op1 << Uint32(10)) |
+                                          (rd1 << Uint32(6)) | r1) if has1 else Uint32(0xffffffff)
+                                    cmin = Uint32(cute.arch.warp_redux_sync(min(c0, c1), 'umin'))
+                                    win = cmin & Uint32(63)
+                                    cb_w = Int32(cmin >> Uint32(11))
+                                    wi_w = cute.arch.shuffle_sync(w0 if win < Uint32(32) else w1, win & Uint32(31))
+                                    take = Int32(2) if (rem_u >= Int32(2) and wi_w == Uint32(0) and cb_w + Int32(2) <= lb_true) else Int32(1)
+                                    if r0 == win:
+                                        w0 += Uint32(take)
+                                    if r1 == win:
+                                        w1 += Uint32(take)
+                                    rem_u -= take
+                        sync_aligned(256, 4)
+                        if w0 > Uint32(0):
                             for k in cutlass.range_constexpr(4):
-                                if tpk >> Uint32(8 * k) & Uint32(255) == ti:
-                                    wpk += Uint32(1) << Uint32(8 * k)
-                            my_b += Int32(1)
-                        pair_sync(Uint32(0))
-                        e_i += Int32(1)
-                r_it += Int32(1)
-            if r64 < Uint32(r):
-                Bk[r64] = wpk
-                act_t = _ldi32(T, r64) + (Int32(1) if wpk & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk >> Uint32(8) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk >> Uint32(16) & Uint32(255) != Uint32(0) else Int32(0)) + (Int32(1) if wpk >> Uint32(24) != Uint32(0) else Int32(0))
-                ds1b[r64] = Int32(wb) * my_b + Int32(wa) * act_t + _ldi32(dk2, r64)
-                if r64 == rank:
-                    st_global_u32(signals + cfg.off_routed_pool_blocks // 4, Uint32(my_b))
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                                if ((tpk0 >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                                    atom_shared_or_u32(Bk + r0, w0 << Uint32(8 * k))
+                            atom_shared_add_u32(cute.recast_ptr(T0 + r0, dtype=Uint32), w0)
+                        if w1 > Uint32(0):
+                            for k in cutlass.range_constexpr(4):
+                                if ((tpk1 >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                                    atom_shared_or_u32(Bk + r1, w1 << Uint32(8 * k))
+                            atom_shared_add_u32(cute.recast_ptr(T0 + r1, dtype=Uint32), w1)
+                        sync_aligned(256, 4)
+            if warp == Uint32(0):
+                my_b0 = _ldi32(T0, r0)
+                my_b1 = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+                wpk0 = _ldu32(Bk, r0)
+                wpk1 = _ldu32(Bk, r1) if r1 < Uint32(r) else Uint32(0)
+                tpk0 = _ldu32(plist, Uint32(96) + r0) if r0 < Uint32(r) else Uint32(0xffffffff)
+                tpk1 = _ldu32(plist, Uint32(96) + r1) if r1 < Uint32(r) else Uint32(0xffffffff)
+                for _r_it in cutlass.range_constexpr(4):
+                    top_b = Int32(cute.arch.warp_redux_sync(max(my_b0, my_b1), 'max'))
+                    if top_b > lb_true:
+                        lo_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and my_b0 <= top_b - Int32(2)))
+                        lo_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and my_b1 <= top_b - Int32(2)))
+                        low64 = (Uint64(lo_m1) << Uint64(32)) | Uint64(lo_m0)
+                        if low64 != Uint64(0):
+                            pk_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and my_b0 == top_b))
+                            pk_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and my_b1 == top_b))
+                            pk64 = (Uint64(pk_m1) << Uint64(32)) | Uint64(pk_m0)
+                            adj0 = Uint64(0)
+                            adj1 = Uint64(0)
+                            if r0 < Uint32(r):
+                                for k in cutlass.range_constexpr(4):
+                                    tk = (tpk0 >> Uint32(8 * k)) & Uint32(255)
+                                    if ((wpk0 >> Uint32(8 * k)) & Uint32(255)) > Uint32(0) and tk < Uint32(32):
+                                        adj0 |= (Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk + Uint32(1))) << Uint64(32)) | \
+                                                Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk))
+                                adj0 &= ~(Uint64(1) << Uint64(r0))
+                            if r1 < Uint32(r):
+                                for k in cutlass.range_constexpr(4):
+                                    tk = (tpk1 >> Uint32(8 * k)) & Uint32(255)
+                                    if ((wpk1 >> Uint32(8 * k)) & Uint32(255)) > Uint32(0) and tk < Uint32(32):
+                                        adj1 |= (Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk + Uint32(1))) << Uint64(32)) | \
+                                                Uint64(_ldu32(plist, Uint32(32) + Uint32(2) * tk))
+                                adj1 &= ~(Uint64(1) << Uint64(r1))
+                            used = Uint64(0)
+                            pit = pk64
+                            while pit != Uint64(0) and (low64 & ~used) != Uint64(0):
+                                p_idx = ffsll_minus1(pit)
+                                pit &= pit - Uint64(1)
+                                a_p = (Uint64(cute.arch.shuffle_sync(Uint32(adj0 >> Uint64(32)), p_idx & Uint32(31))) << Uint64(32) |
+                                       Uint64(cute.arch.shuffle_sync(Uint32(adj0), p_idx & Uint32(31)))) if p_idx < Uint32(32) else (
+                                       Uint64(cute.arch.shuffle_sync(Uint32(adj1 >> Uint64(32)), p_idx & Uint32(31))) << Uint64(32) |
+                                       Uint64(cute.arch.shuffle_sync(Uint32(adj1), p_idx & Uint32(31))))
+                                cd = a_p & low64 & ~used
+                                if cd != Uint64(0):
+                                    b_idx = ffsll_minus1(cd)
+                                    best_sc = Uint32(0xffffffff)
+                                    if r0 == p_idx:
+                                        for k in cutlass.range_constexpr(4):
+                                            owk = (wpk0 >> Uint32(8 * k)) & Uint32(255)
+                                            tk = (tpk0 >> Uint32(8 * k)) & Uint32(255)
+                                            if owk > Uint32(0) and tk < Uint32(32):
+                                                bmw = _ldu32(plist, Uint32(32) + Uint32(2) * tk + (b_idx >> Uint32(5)))
+                                                if ((bmw >> (b_idx & Uint32(31))) & Uint32(1)) != Uint32(0):
+                                                    sc = ((Uint32(0) if owk == Uint32(1) else Uint32(1)) << Uint32(8)) | (Uint32(k) << Uint32(6)) | tk
+                                                    if sc < best_sc:
+                                                        best_sc = sc
+                                    elif r1 == p_idx:
+                                        for k in cutlass.range_constexpr(4):
+                                            owk = (wpk1 >> Uint32(8 * k)) & Uint32(255)
+                                            tk = (tpk1 >> Uint32(8 * k)) & Uint32(255)
+                                            if owk > Uint32(0) and tk < Uint32(32):
+                                                bmw = _ldu32(plist, Uint32(32) + Uint32(2) * tk + (b_idx >> Uint32(5)))
+                                                if ((bmw >> (b_idx & Uint32(31))) & Uint32(1)) != Uint32(0):
+                                                    sc = ((Uint32(0) if owk == Uint32(1) else Uint32(1)) << Uint32(8)) | (Uint32(k) << Uint32(6)) | tk
+                                                    if sc < best_sc:
+                                                        best_sc = sc
+                                    best_sc = Uint32(cute.arch.shuffle_sync(best_sc, p_idx & Uint32(31)))
+                                    if best_sc != Uint32(0xffffffff):
+                                        used |= (Uint64(1) << Uint64(p_idx)) | (Uint64(1) << Uint64(b_idx))
+                                        ti = best_sc & Uint32(31)
+                                        if r0 == p_idx:
+                                            wpk0 -= Uint32(1) << (Uint32(8) * ((best_sc >> Uint32(6)) & Uint32(3)))
+                                            my_b0 -= Int32(1)
+                                        if r1 == p_idx:
+                                            wpk1 -= Uint32(1) << (Uint32(8) * ((best_sc >> Uint32(6)) & Uint32(3)))
+                                            my_b1 -= Int32(1)
+                                        if r0 == b_idx:
+                                            for k in cutlass.range_constexpr(4):
+                                                if ((tpk0 >> Uint32(8 * k)) & Uint32(255)) == ti:
+                                                    wpk0 += Uint32(1) << Uint32(8 * k)
+                                            my_b0 += Int32(1)
+                                        if r1 == b_idx:
+                                            for k in cutlass.range_constexpr(4):
+                                                if ((tpk1 >> Uint32(8 * k)) & Uint32(255)) == ti:
+                                                    wpk1 += Uint32(1) << Uint32(8 * k)
+                                            my_b1 += Int32(1)
+                Bk[r0] = wpk0
+                T0[r0] = my_b0
+                if r1 < Uint32(r):
+                    Bk[r1] = wpk1
+                    T0[r1] = my_b1
+        elif warp == Uint32(8):
+            self._wait_local_rep_sums(signals, gen, rank, emask, lane)
+        sync_aligned(cfg.plan_threads, 1)
 
-        # Phase D: direct 2-warp register publication of `eco_quota` & `eco_quota_start` with single-tail shed.
-        for step in cutlass.range_constexpr(4):
-            i = Int32(step * 8) + Int32(epair)
-            if i < k_rep_tot:
-                nb_be = _ldi32(csh, i)
-                if nb_be != Int32(0):
-                    tpk = _ldu32(plist, 96 + r64) if r64 < Uint32(r) else Uint32(4294967295)
-                    wpk = _ldu32(Bk, r64) if r64 < Uint32(r) else Uint32(0)
-                    wi = Int32(0)
-                    k_loc = Int32(-1)
-                    for k in cutlass.range_constexpr(4):
-                        if tpk >> Uint32(8 * k) & Uint32(255) == Uint32(i):
-                            wi = Int32(wpk >> Uint32(8 * k) & Uint32(255))
-                            k_loc = Int32(k)
-                    my_rk = Uint32(_ldu32(cute.recast_ptr(ds1b, dtype=Uint32), r64)) << Uint32(6) | r64 if wi > Int32(0) else Uint32(0)
-                    rmax_h = Uint32(cute.arch.warp_redux_sync(my_rk, 'max'))
+        # Phase D: critical-path local replica quota publication (warps 0..3).
+        if warp < Uint32(4):
+            tpk_self = _ldu32(plist, Uint32(96) + rank)
+            i_self = (tpk_self >> (Uint32(8) * warp)) & Uint32(255)
+            rep_blk_local = Int32(0)
+            gs_self = rank * Uint32(s) + Uint32(s - 4) + warp
+            if i_self < Uint32(32):
+                nb_i = _ldi32(csh, i_self)
+                if nb_i == Int32(0):
                     if lane == Uint32(0):
-                        de1[epair * Uint32(2) + half] = rmax_h
-                    pair_sync(epair)
-                    r_max = max(_ldu32(de1, epair * Uint32(2)), _ldu32(de1, epair * Uint32(2) + Uint32(1))) & Uint32(63)
-                    ne_tot = Int32(_ldu32(counts, _ldu32(plist, i)))
-                    rem_t = ne_tot - ((nb_be >> Int32(16)) - Int32(1)) * Int32(bm)
-                    qv = ((wi - Int32(1)) * Int32(bm) + rem_t if r64 == r_max else wi * Int32(bm)) if wi > Int32(0) else Int32(0)
-                    pfx_q = qv
+                        oq[gs_self] = Uint32(0)
+                        os_[gs_self] = Uint32(0)
+                else:
+                    tpk_l0 = _ldu32(plist, Uint32(96) + r0)
+                    tpk_l1 = _ldu32(plist, Uint32(96) + r1) if r1 < Uint32(r) else Uint32(0xffffffff)
+                    wpk_l0 = _ldu32(Bk, r0)
+                    wpk_l1 = _ldu32(Bk, r1) if r1 < Uint32(r) else Uint32(0)
+                    wi0 = Int32(0)
+                    wi1 = Int32(0)
+                    for k in cutlass.range_constexpr(4):
+                        if ((tpk_l0 >> Uint32(8 * k)) & Uint32(255)) == i_self:
+                            wi0 = Int32((wpk_l0 >> Uint32(8 * k)) & Uint32(255))
+                        if ((tpk_l1 >> Uint32(8 * k)) & Uint32(255)) == i_self:
+                            wi1 = Int32((wpk_l1 >> Uint32(8 * k)) & Uint32(255))
+                    rk0 = ((Uint32(_ldi32(T0, r0)) << Uint32(6)) | r0) if wi0 > Int32(0) else Uint32(0)
+                    rk1 = ((Uint32(_ldi32(T0, r1)) << Uint32(6)) | r1) if wi1 > Int32(0) else Uint32(0)
+                    r_max = Uint32(cute.arch.warp_redux_sync(max(rk0, rk1), 'max')) & Uint32(63)
+                    ne_tot = _ldi32(oadd, i_self)
+                    rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                    qv0 = (((wi0 - Int32(1)) * bm + rem_t) if r0 == r_max else (wi0 * bm)) if wi0 > Int32(0) else Int32(0)
+                    qv1 = (((wi1 - Int32(1)) * bm + rem_t) if r1 == r_max else (wi1 * bm)) if wi1 > Int32(0) else Int32(0)
+                    pfx0 = qv0
+                    pfx1 = qv1
                     for d in (1, 2, 4, 8, 16):
-                        up = Int32(cute.arch.shuffle_sync_up(pfx_q, offset=d, mask=-1, mask_and_clamp=0))
+                        u0 = Int32(cute.arch.shuffle_sync_up(pfx0, offset=d, mask=-1, mask_and_clamp=0))
+                        u1 = Int32(cute.arch.shuffle_sync_up(pfx1, offset=d, mask=-1, mask_and_clamp=0))
                         if lane >= Uint32(d):
-                            pfx_q += up
-                    if half == Uint32(0) and lane == Uint32(31):
-                        dr2[epair] = Uint32(pfx_q)
-                    pair_sync(epair)
-                    base_hi = Int32(_ldu32(dr2, epair)) if half == Uint32(1) else Int32(0)
-                    if r64 < Uint32(r) and k_loc >= Int32(0):
-                        gs = r64 * Uint32(s) + Uint32(s - 4) + Uint32(k_loc)
-                        oq0[gs] = Uint32(qv)
-                        os0[gs] = Uint32(base_hi + pfx_q - qv)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                            pfx0 += u0
+                            pfx1 += u1
+                    tot0 = Int32(cute.arch.shuffle_sync(pfx0, Uint32(31)))
+                    if r0 == rank:
+                        oq[gs_self] = Uint32(qv0)
+                        os_[gs_self] = Uint32(pfx0 - qv0)
+                        if qv0 > Int32(0):
+                            rep_blk_local = (qv0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    elif r1 == rank:
+                        oq[gs_self] = Uint32(qv1)
+                        os_[gs_self] = Uint32(tot0 + pfx1 - qv1)
+                        if qv1 > Int32(0):
+                            rep_blk_local = (qv1 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+            elif lane == Uint32(0) and Int32(s - 4) + Int32(warp) >= _ldi32(din2, rank):
+                oq[gs_self] = Uint32(0)
+                os_[gs_self] = Uint32(0)
+            if cutlass.const_expr(cfg.auto_bm):
+                if ((r0 == rank or r1 == rank) and rep_blk_local > Int32(0)):
+                    atom_shared_add_u32(cute.recast_ptr(s_prev, dtype=Uint32), Uint32(rep_blk_local))
+            sync_aligned(128, 3)
+            if tid == Uint32(0):
+                my_blocks = _ldu32(cute.recast_ptr(s_prev, dtype=Uint32), 0)
+                if not cutlass.const_expr(cfg.auto_bm):
+                    my_blocks = _ldu32(cute.recast_ptr(T0 + rank, dtype=Uint32), 0)
+                st_global_u32(signals + cfg.off_routed_pool_blocks // 4, my_blocks)
+                fence_gpu()
+                st_release_gpu_u32(signals + cfg.off_plan_ready // 4, epoch + Uint32(1))
+
+        # Off-critical-path tail: 64-bit dyn_copymask + fixed & non-local quota rows.
+        gs_f = tid
+        while gs_f < Uint32(p):
+            hr_f = gs_f // Uint32(s)
+            hl_f = gs_f % Uint32(s)
+            if Int32(hl_f) < _ldi32(din2, hr_f):
+                oq[gs_f] = _ldu32(counts, _ldi32(phy, gs_f))
+                os_[gs_f] = Uint32(0)
+            elif hr_f != rank:
+                tpk_f = _ldu32(plist, Uint32(96) + hr_f)
+                kl_f = Int32(hl_f) - Int32(s - 4)
+                if kl_f < Int32(0) or ((tpk_f >> Uint32(8 * kl_f)) & Uint32(255)) >= Uint32(32):
+                    oq[gs_f] = Uint32(0)
+                    os_[gs_f] = Uint32(0)
+            gs_f += Uint32(cfg.plan_threads)
+        dyn_cm64 = signals + cfg.off_dyn_copymask // 4 + gen * Uint32(2 * cfg.es)
+        if cutlass.const_expr(cfg.emit_dyn_copymask):
+            e_i = tid
+            while e_i < Uint32(cfg.es):
+                cm_lo = ld_global_u32(meta + cfg.off_copymask + Uint32(2) * e_i)
+                cm_hi = ld_global_u32(meta + cfg.off_copymask + Uint32(2) * e_i + Uint32(1))
+                if Uint32(cute.arch.popc(cm_lo)) + Uint32(cute.arch.popc(cm_hi)) <= Uint32(1):
+                    dyn_cm64[Uint32(2) * e_i] = cm_lo
+                    dyn_cm64[Uint32(2) * e_i + Uint32(1)] = cm_hi
+                e_i += Uint32(cfg.plan_threads)
+
+        table_u32 = signals + cfg.off_eco_counts // 4 + gen * Uint32(cfg.rs * cfg.cnt_row_words)
+        for step in cutlass.range_constexpr(2):
+            i = Int32(step * 16) + Int32(warp)
+            if i < k_rep_tot:
+                e_rep = _ldu32(plist, i)
+                nb_i = _ldi32(csh, i)
+                tpk0 = _ldu32(plist, Uint32(96) + r0) if r0 < Uint32(r) else Uint32(0xffffffff)
+                tpk1 = _ldu32(plist, Uint32(96) + r1) if r1 < Uint32(r) else Uint32(0xffffffff)
+                kl0 = Int32(-1)
+                kl1 = Int32(-1)
+                for k in cutlass.range_constexpr(4):
+                    if ((tpk0 >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                        kl0 = Int32(k)
+                    if ((tpk1 >> Uint32(8 * k)) & Uint32(255)) == Uint32(i):
+                        kl1 = Int32(k)
+                if nb_i == Int32(0):
+                    if cutlass.const_expr(cfg.emit_dyn_copymask):
+                        if lane == Uint32(0):
+                            dyn_cm64[Uint32(2) * e_rep] = Uint32(0)
+                            dyn_cm64[Uint32(2) * e_rep + Uint32(1)] = Uint32(0)
+                    if r0 < Uint32(r) and r0 != rank and kl0 >= Int32(0):
+                        gs0 = r0 * Uint32(s) + Uint32(s - 4) + Uint32(kl0)
+                        oq[gs0] = Uint32(0)
+                        os_[gs0] = Uint32(0)
+                    if r1 < Uint32(r) and r1 != rank and kl1 >= Int32(0):
+                        gs1 = r1 * Uint32(s) + Uint32(s - 4) + Uint32(kl1)
+                        oq[gs1] = Uint32(0)
+                        os_[gs1] = Uint32(0)
+                else:
+                    wpk0 = _ldu32(Bk, r0)
+                    wpk1 = _ldu32(Bk, r1) if r1 < Uint32(r) else Uint32(0)
+                    wi0 = Int32((wpk0 >> Uint32(8 * kl0)) & Uint32(255)) if kl0 >= Int32(0) else Int32(0)
+                    wi1 = Int32((wpk1 >> Uint32(8 * kl1)) & Uint32(255)) if kl1 >= Int32(0) else Int32(0)
+                    rk0 = ((Uint32(_ldi32(T0, r0)) << Uint32(6)) | r0) if wi0 > Int32(0) else Uint32(0)
+                    rk1 = ((Uint32(_ldi32(T0, r1)) << Uint32(6)) | r1) if wi1 > Int32(0) else Uint32(0)
+                    r_max = Uint32(cute.arch.warp_redux_sync(max(rk0, rk1), 'max')) & Uint32(63)
+                    ne_tot = _ldi32(oadd, i)
+                    rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                    qv0 = (((wi0 - Int32(1)) * bm + rem_t) if r0 == r_max else (wi0 * bm)) if wi0 > Int32(0) else Int32(0)
+                    qv1 = (((wi1 - Int32(1)) * bm + rem_t) if r1 == r_max else (wi1 * bm)) if wi1 > Int32(0) else Int32(0)
+                    pfx0 = qv0
+                    pfx1 = qv1
+                    for d in (1, 2, 4, 8, 16):
+                        u0 = Int32(cute.arch.shuffle_sync_up(pfx0, offset=d, mask=-1, mask_and_clamp=0))
+                        u1 = Int32(cute.arch.shuffle_sync_up(pfx1, offset=d, mask=-1, mask_and_clamp=0))
+                        if lane >= Uint32(d):
+                            pfx0 += u0
+                            pfx1 += u1
+                    tot0 = Int32(cute.arch.shuffle_sync(pfx0, Uint32(31)))
+                    s0_0 = Uint32(pfx0 - qv0)
+                    s0_1 = Uint32(tot0 + pfx1 - qv1)
+                    if cutlass.const_expr(cfg.emit_dyn_copymask):
+                        s1_0 = Uint32(pfx0)
+                        s1_1 = Uint32(tot0 + pfx1)
+                        cl0 = self._unpack_rank_count(table_u32, r0, e_rep) if r0 < Uint32(r) else Uint32(0)
+                        cl1 = self._unpack_rank_count(table_u32, r1, e_rep) if r1 < Uint32(r) else Uint32(0)
+                        lo_me = Uint32(cute.arch.warp_redux_sync(
+                            Int32((cl0 if r0 < rank else Uint32(0)) + (cl1 if r1 < rank else Uint32(0))), 'add'))
+                        c_me = Uint32(cute.arch.shuffle_sync(cl0 if rank < Uint32(32) else cl1, rank & Uint32(31)))
+                        hi_me = lo_me + c_me
+                        am0 = Uint32(cute.arch.vote_ballot_sync(c_me > Uint32(0) and qv0 > Int32(0) and s0_0 < hi_me and s1_0 > lo_me))
+                        am1 = Uint32(cute.arch.vote_ballot_sync(c_me > Uint32(0) and qv1 > Int32(0) and s0_1 < hi_me and s1_1 > lo_me))
+                        if lane == Uint32(0):
+                            dyn_cm64[Uint32(2) * e_rep] = am0
+                            dyn_cm64[Uint32(2) * e_rep + Uint32(1)] = am1
+                    if r0 < Uint32(r) and r0 != rank and kl0 >= Int32(0):
+                        gs0 = r0 * Uint32(s) + Uint32(s - 4) + Uint32(kl0)
+                        oq[gs0] = Uint32(qv0)
+                        os_[gs0] = s0_0
+                    if r1 < Uint32(r) and r1 != rank and kl1 >= Int32(0):
+                        gs1 = r1 * Uint32(s) + Uint32(s - 4) + Uint32(kl1)
+                        oq[gs1] = Uint32(qv1)
+                        os_[gs1] = s0_1
+        sync_aligned(cfg.plan_threads, 1)
 
     @cute.jit
-    def _general_path(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer, rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32) -> None:
+    def _solve_and_publish_csr(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer,
+                               rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32,
+                               epoch: Uint32, gen: Uint32, bm: Int32) -> None:
+        """Universal `<16 KB` CSR-Bitmask path supporting arbitrary `P, R <= 64, K_rep, and slot orderings`."""
         cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        bm = cfg.block_m
+        p, r, s = cfg.ps, cfg.rs, cfg.s
         smem = cfg.smem
         counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
         phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        clen = cute.recast_ptr(sm_base + smem['clen'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        plist_base = sm_base + smem['plist']
-        plist = cute.recast_ptr(plist_base, dtype=Uint32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        y = cute.recast_ptr(sm_base + smem['y'], dtype=Int32)
-        pf = cute.recast_ptr(sm_base + smem['pf'], dtype=Int32)
-        rm = cute.recast_ptr(sm_base + smem['rm'], dtype=Int32)
+        emask = cute.recast_ptr(sm_base + smem['emask'], dtype=Uint32)
+        u_e = cute.recast_ptr(sm_base + smem['csr_e'], dtype=Uint16)
+        u_eoff = cute.recast_ptr(sm_base + smem['csr_eoff'], dtype=Uint16)
+        u_rmask = cute.recast_ptr(sm_base + smem['csr_rmask'], dtype=Uint32)
+        u_egid = cute.recast_ptr(sm_base + smem['csr_egid'], dtype=Uint32)
+        u_roff = cute.recast_ptr(sm_base + smem['csr_roff'], dtype=Uint16)
+        u_rlist = cute.recast_ptr(sm_base + smem['csr_rlist'], dtype=Uint32)
+        u_blk = cute.recast_ptr(sm_base + smem['csr_ublk'], dtype=Uint32)
+        adj64 = cute.recast_ptr(sm_base + smem['csr_adj64'], dtype=Uint64)
+        hdr = cute.recast_ptr(sm_base + smem['csr_hdr'], dtype=Uint32)
+
         T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        hplaced = cute.recast_ptr(sm_base + smem['cnt'], dtype=Uint16)
-        hsc = cute.recast_ptr(sm_base + smem['emask'], dtype=Int32)
-        ckey = cute.recast_ptr(sm_base + smem['ckey'], dtype=Int32)
+        Bk = cute.recast_ptr(sm_base + smem['Bk'], dtype=Uint32)
+        de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Uint32)
+        din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
         csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
-        epk = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
-        oadd = epk
-        upos = cute.recast_ptr(plist_base, dtype=Int32)
+        oadd = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
+        s_nb = cute.recast_ptr(sm_base + smem['s_nb'], dtype=Int32)
+        s_warm = cute.recast_ptr(sm_base + smem['s_warm'], dtype=Int32)
         s_prev = cute.recast_ptr(sm_base + smem['s_prev'], dtype=Int32)
-        erm = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        clane = ckey
-        mord = csh
-        useq = cute.recast_ptr(sm_base + smem['de1'], dtype=Int32)
-        gs1 = tid
-        while gs1 < Uint32(p):
-            n = Int32(_ldu32(counts, _ldi32(phy, gs1)))
-            rm[gs1] = n - ((n + Int32(bm - 1)) // Int32(bm) - Int32(1)) * Int32(bm) if n > Int32(0) else Int32(0)
-            if _ldi32(clen, gs1) <= Int32(1):
-                single = _ldi32(clen, gs1) == Int32(1)
-                q[gs1] = n if single else Int32(0)
-                y[gs1] = (n + Int32(bm - 1)) // Int32(bm) - Int32(1) if single and n > Int32(0) else Int32(0)
-                pf[gs1] = Int32(1) if single and n > Int32(0) else Int32(0)
-            else:
-                y[gs1] = Int32(0)
-                pf[gs1] = Int32(0)
-                q[gs1] = Int32(0)
-            gs1 += Uint32(cfg.plan_threads)
-        r_iter = tid
-        while r_iter < Uint32(r):
-            T[r_iter] = Int32(0)
-            dk2[r_iter] = Int32(0)
-            r_iter += Uint32(cfg.plan_threads)
-        if tid == Uint32(0):
-            st_volatile_shared_s32(hsc + 0, Int32(0))
-            st_volatile_shared_s32(hsc + 1, Int32(0))
-            for d in cutlass.range_constexpr(4, 19):
-                hsc[d] = Int32(0)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        gs2 = tid
-        while gs2 < Uint32(p):
-            if _ldi32(clen, gs2) <= Int32(1) and _ldi32(pf, gs2) != Int32(0):
-                atom_shared_add_u32(cute.recast_ptr(T + gs2 // Uint32(s), dtype=Uint32), Uint32(_ldi32(y, gs2) + Int32(1)))
-            gs2 += Uint32(cfg.plan_threads)
-        if warp == Uint32(0):
-            nmv0 = Int32(0)
-            for e0 in cutlass.range_constexpr(0, e, 32):
-                expert = Int32(e0) + Int32(lane)
-                mv = expert < Int32(e) and _ldi32(ecnt, expert) >= Int32(2) and (_ldu32(counts, expert) > Uint32(0))
-                bal = Uint32(cute.arch.vote_ballot_sync(mv))
-                if mv:
-                    hplaced[nmv0 + Int32(cute.arch.popc(bal & (Uint32(1) << lane) - Uint32(1)))] = Uint16(expert)
-                nmv0 += Int32(cute.arch.popc(bal))
-            if lane == Uint32(0):
-                st_volatile_shared_s32(hsc + 0, nmv0)
-                s_prev[0] = nmv0
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        nmv = ld_volatile_shared_s32(hsc + 0)
-        if warp == Uint32(1):
-            fm = Int32(0)
-            fs = Int32(0)
-            rr = Int32(lane)
-            while rr < Int32(r):
-                fm = max(fm, _ldi32(T, rr))
-                fs += _ldi32(T, rr)
-                rr += Int32(32)
-            for off in (16, 8, 4, 2, 1):
-                fm = max(fm, Int32(cute.arch.shuffle_sync_bfly(fm, offset=off, mask=-1, mask_and_clamp=31)))
-                fs += Int32(cute.arch.shuffle_sync_bfly(fs, offset=off, mask=-1, mask_and_clamp=31))
-            if lane == Uint32(0):
-                st_volatile_shared_s32(hsc + 24, fm)
-                st_volatile_shared_s32(hsc + 25, fs)
-        f_iter = Int32(tid)
-        while f_iter < nmv:
-            g = Int32(_ldu32(hplaced, f_iter))
-            ord_word = Int32(63) - _ldi32(ecnt, g) << Int32(23) if cfg.ord != 0 else Int32(0)
-            oadd[f_iter] = ord_word | Int32(_ldu32(counts, g) << Uint32(10)) | Int32(1023) - _ldi32(cslot, _ldi32(eoff, g))
-            f_iter += Int32(cfg.plan_threads)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        i_iter = Int32(tid)
-        while i_iter < nmv:
-            expert = Int32(_ldu32(hplaced, i_iter))
-            me = _ldi32(oadd, i_iter)
-            rk = Int32(0)
-            f = Int32(0)
-            while f < nmv:
-                if _ldi32(oadd, f) > me:
-                    rk += Int32(1)
-                f += Int32(1)
-            mord[rk] = expert
-            i_iter += Int32(cfg.plan_threads)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        w_iter = Int32(warp)
-        while w_iter < nmv:
-            expert = _ldi32(mord, w_iter)
-            oo = _ldi32(eoff, expert)
-            kk = _ldi32(ecnt, expert)
-            cnt_e = _ldu32(counts, expert)
-            nbe = (cnt_e + Uint32(bm - 1)) // Uint32(bm)
-            bit = Uint32(1) << (Uint32(_ldi32(cslot, oo + Int32(lane))) // Uint32(s) & Uint32(31)) if lane < Uint32(kk) else Uint32(0)
-            rmk = Uint64(cute.arch.warp_redux_sync(bit, 'or'))
-            if lane == Uint32(0):
-                erm[expert] = rmk if popcll_u64(rmk) == Uint32(kk) else Uint64(0)
-                rem_e = cnt_e - fast_udiv_u32(cnt_e, nbe) * nbe if cfg.split != 0 else Uint32(0)
-                epk[w_iter] = Int32(Uint32(oo) | Uint32(kk) << Uint32(14) | nbe << Uint32(20) | rem_e << Uint32(26))
-            w_iter += Int32(cfg.plan_warps)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        if warp == Uint32(0):
-            if nmv <= Int32(64):
-                i0 = Int32(lane)
-                i1 = i0 + Int32(32)
-                v0 = i0 < nmv
-                v1 = i1 < nmv
-                e0 = Int32(_ldi32(mord, i0)) if v0 else Int32(0)
-                e1 = Int32(_ldi32(mord, i1)) if v1 else Int32(0)
-                r64_0 = _ldu64(erm, e0) if v0 else Uint64(0)
-                r64_1 = _ldu64(erm, e1) if v1 else Uint64(0)
-                m0 = (Uint32(r64_0) if r64_0 != Uint64(0) else Uint32(4294967295)) if v0 else Uint32(0)
-                m1 = (Uint32(r64_1) if r64_1 != Uint64(0) else Uint32(4294967295)) if v1 else Uint32(0)
-                u0 = Int32(_ldi32(epk, i0) >> Int32(20) & Int32(63)) if v0 else Int32(0)
-                u1 = Int32(_ldi32(epk, i1) >> Int32(20) & Int32(63)) if v1 else Int32(0)
-                inc0 = u0
-                inc1 = u1
-                for off in (1, 2, 4, 8, 16):
-                    x0 = Int32(cute.arch.shuffle_sync_up(inc0, offset=off, mask=-1, mask_and_clamp=0))
-                    x1 = Int32(cute.arch.shuffle_sync_up(inc1, offset=off, mask=-1, mask_and_clamp=0))
-                    if i0 >= Int32(off):
-                        inc0 += x0
-                        inc1 += x1
-                sum0 = Int32(cute.arch.shuffle_sync(inc0, 31))
-                if v0:
-                    upos[256 + i0] = inc0 - u0
-                if v1:
-                    upos[256 + i1] = sum0 + inc1 - u1
-                total_units = sum0 + Int32(cute.arch.shuffle_sync(inc1, 31))
-                cmask = Uint32(0)
-                ccnt = Int32(0)
-                rnd = Int32(0)
-                col0 = Int32(0)
-                col1 = Int32(0)
-                st0 = i0 < Int32(0)
-                st1 = i1 < Int32(0)
-                ovf = i0 < Int32(0)
-                n0 = min(nmv, Int32(32))
-                for i in cutlass.range_constexpr(32):
-                    if i < n0:
-                        m = Uint32(cute.arch.shuffle_sync(m0, i))
-                        br = cmask & m != Uint32(0) or ccnt == Int32(cfg.plan_warps)
-                        if br:
-                            rnd += Int32(1)
-                            cmask = Uint32(0)
-                            ccnt = Int32(0)
-                            ovf = ovf or rnd >= Int32(r)
-                        if ovf:
-                            pass
-                        else:
-                            if i0 == Int32(i):
-                                col0 = rnd
-                                st0 = br
-                            cmask |= m
-                            ccnt += Int32(1)
-                for i in cutlass.range_constexpr(32, 64):
-                    if i < nmv:
-                        m = Uint32(cute.arch.shuffle_sync(m1, i - 32))
-                        br = cmask & m != Uint32(0) or ccnt == Int32(cfg.plan_warps)
-                        if br:
-                            rnd += Int32(1)
-                            cmask = Uint32(0)
-                            ccnt = Int32(0)
-                            ovf = ovf or rnd >= Int32(r)
-                        if ovf:
-                            pass
-                        else:
-                            if i1 == Int32(i):
-                                col1 = rnd
-                                st1 = br
-                            cmask |= m
-                            ccnt += Int32(1)
+        oq = signals + cfg.off_quota // 4 + gen * Uint32(cfg.qb)
+        os_ = signals + cfg.off_quota_start // 4 + gen * Uint32(cfg.qb)
+
+        u_krep = hdr[0]
+        u_urep = hdr[1]
+
+        # Phase A: Per-rank fixed loads via bitmask `emask` in SMEM/registers only (zero global stores on critical path!).
+        if cutlass.const_expr(r <= 16):
+            if warp < Uint32(r):
+                hb = Int32(0)
+                hb_local = Int32(0)
+                hloc = lane
+                while hloc < Uint32(s):
+                    gs = warp * Uint32(s) + hloc
+                    is_fx = ((_ldu32(emask, warp * Uint32(cfg.em_w) + (hloc >> Uint32(5))) >> (hloc & Uint32(31))) & Uint32(1)) != Uint32(0)
+                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                    if is_fx and warp == rank and qs0 > Int32(0):
+                        hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    if qs0 > Int32(0):
+                        hb += (qs0 + bm - Int32(1)) // bm
+                    hloc += Uint32(32)
+                hb = Int32(cute.arch.warp_redux_sync(hb, 'add'))
+                if cutlass.const_expr(cfg.auto_bm):
+                    hb_local = Int32(cute.arch.warp_redux_sync(hb_local, 'add'))
                 if lane == Uint32(0):
-                    useq0 = Int32(0)
-                    useq[0] = useq0
-                if v0 and st0:
-                    useq[col0] = i0
-                if v1 and st1:
-                    useq[col1] = i1
-                if lane == Uint32(0):
-                    hsc[20] = Int32(0) if ovf else rnd + Int32(1)
-                    hsc[21] = total_units
-                    hsc[22] = rnd + Int32(1)
-                    if ovf:
-                        pass
-                    else:
-                        st_volatile_shared_s32(hsc + 1, total_units)
-            elif lane == Uint32(0):
-                cmask = Uint32(0)
-                ccnt = Int32(0)
-                nw = Int32(0)
-                du = Int32(0)
-                ovf = Uint32(0)
-                useq[0] = Int32(0)
-                go = True
-                i = Int32(0)
-                while go and i < nmv:
-                    r64 = _ldu64(erm, _ldi32(mord, i))
-                    m = Uint32(r64) if r64 != Uint64(0) else Uint32(4294967295)
-                    if cmask & m != Uint32(0) or ccnt == Int32(cfg.plan_warps):
-                        nw += Int32(1)
-                        cmask = Uint32(0)
-                        ccnt = Int32(0)
-                        if nw >= Int32(r):
-                            ovf = Uint32(1)
-                            go = False
-                        else:
-                            useq[nw] = i
-                    if go:
-                        cmask |= m
-                        ccnt += Int32(1)
-                        upos[256 + i] = du
-                        du += _ldi32(epk, i) >> Int32(20) & Int32(63)
-                    i += Int32(1)
-                hsc[20] = Int32(0) if ovf != Uint32(0) else nw + Int32(1)
-                hsc[21] = du
-                hsc[22] = nw + Int32(1)
-                if ovf == Uint32(0):
-                    st_volatile_shared_s32(hsc + 1, du)
+                    T0[warp] = hb
+                    din2[warp] = Int32(ld_shared_u16(u_roff + warp + Uint32(1))) - Int32(ld_shared_u16(u_roff + warp))
+                    if warp == rank:
+                        s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
+        elif cutlass.const_expr(r <= 32):
+            hr = (warp << Uint32(1)) | (lane >> Uint32(4))
+            loc0 = lane & Uint32(15)
+            hb = Int32(0)
+            hb_local = Int32(0)
+            if hr < Uint32(r):
+                hloc = loc0
+                while hloc < Uint32(s):
+                    gs = hr * Uint32(s) + hloc
+                    is_fx = ((_ldu32(emask, hr * Uint32(cfg.em_w) + (hloc >> Uint32(5))) >> (hloc & Uint32(31))) & Uint32(1)) != Uint32(0)
+                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                    if is_fx and hr == rank and qs0 > Int32(0):
+                        hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    if qs0 > Int32(0):
+                        hb += (qs0 + bm - Int32(1)) // bm
+                    hloc += Uint32(16)
+            for off in (8, 4, 2, 1):
+                hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
+                if cutlass.const_expr(cfg.auto_bm):
+                    hb_local += Int32(cute.arch.shuffle_sync_bfly(hb_local, offset=off, mask=-1, mask_and_clamp=31))
+            if hr < Uint32(r) and loc0 == Uint32(0):
+                T0[hr] = hb
+                din2[hr] = Int32(ld_shared_u16(u_roff + hr + Uint32(1))) - Int32(ld_shared_u16(u_roff + hr))
+                if hr == rank:
+                    s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
         else:
-            x = Int32(tid) - Int32(32)
-            # Waterfill reads clane[expert_index * 32 + lane], so populate
-            # every lane of each replica row cached in the scratch table.
-            x_max = min(nmv, Int32(2 * p // 32)) * Int32(32)
-            go = x >= Int32(0) and x < x_max
-            while go:
-                i_idx = x >> Int32(5)
-                l_idx = x & Int32(31)
-                pval = _ldi32(epk, i_idx)
-                clane[x] = Int32(_ldi32(cslot, (pval & Int32(16383)) + l_idx)) if l_idx < pval >> Int32(14) & Int32(63) else Int32(-1)
-                x += Int32(cfg.plan_threads) - Int32(32)
-                go = x >= Int32(0) and x < x_max
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        self._general_waterfill(sm_base, tid, lane, warp)
+            hr = (warp << Uint32(2)) | (lane >> Uint32(3))
+            loc0 = lane & Uint32(7)
+            hb = Int32(0)
+            hb_local = Int32(0)
+            if hr < Uint32(r):
+                hloc = loc0
+                while hloc < Uint32(s):
+                    gs = hr * Uint32(s) + hloc
+                    is_fx = ((_ldu32(emask, hr * Uint32(cfg.em_w) + (hloc >> Uint32(5))) >> (hloc & Uint32(31))) & Uint32(1)) != Uint32(0)
+                    qs0 = Int32(_ldu32(counts, _ldi32(phy, gs))) if is_fx else Int32(0)
+                    if is_fx and hr == rank and qs0 > Int32(0):
+                        hb_local += (qs0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                    if qs0 > Int32(0):
+                        hb += (qs0 + bm - Int32(1)) // bm
+                    hloc += Uint32(8)
+            for off in (4, 2, 1):
+                hb += Int32(cute.arch.shuffle_sync_bfly(hb, offset=off, mask=-1, mask_and_clamp=31))
+                if cutlass.const_expr(cfg.auto_bm):
+                    hb_local += Int32(cute.arch.shuffle_sync_bfly(hb_local, offset=off, mask=-1, mask_and_clamp=31))
+            if hr < Uint32(r) and loc0 == Uint32(0):
+                T0[hr] = hb
+                din2[hr] = Int32(ld_shared_u16(u_roff + hr + Uint32(1))) - Int32(ld_shared_u16(u_roff + hr))
+                if hr == rank:
+                    s_prev[0] = hb_local if cutlass.const_expr(cfg.auto_bm) else hb
 
-    @cute.jit
-    def _general_waterfill(self, sm_base: cute.Pointer, tid: Uint32, lane: Uint32, warp: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        ogids = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        plist_base = sm_base + smem['plist']
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        y = cute.recast_ptr(sm_base + smem['y'], dtype=Int32)
-        pf = cute.recast_ptr(sm_base + smem['pf'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Int32)
-        hplaced = cute.recast_ptr(sm_base + smem['cnt'], dtype=Uint16)
-        hsc = cute.recast_ptr(sm_base + smem['emask'], dtype=Int32)
-        ckey = cute.recast_ptr(sm_base + smem['ckey'], dtype=Int32)
-        csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
-        epk = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
-        upos = cute.recast_ptr(plist_base, dtype=Int32)
-        hload = T
-        useq = de1
-        mord = csh
-        erm = ogids
-        clane = ckey
-        nmv = ld_volatile_shared_s32(hsc + 0)
-        if _ldi32(hsc, 20) != Int32(0):
-            wv = Int32(0)
-            go = wv < _ldi32(hsc, 20)
-            while go:
-                rs = _ldi32(useq, wv)
-                re = _ldi32(useq, wv + Int32(1)) if wv + Int32(1) < _ldi32(hsc, 20) else nmv
-                idx = rs + Int32(warp)
-                if idx < re:
-                    pval = _ldi32(epk, idx)
-                    kk0 = pval >> Int32(14) & Int32(63)
-                    nb0 = pval >> Int32(20) & Int32(63)
-                    ex0 = Int32(Uint32(pval) >> Uint32(26)) if cfg.split != 0 else Int32(0)
-                    cs = _ldi32(clane, idx * 32 + Int32(lane)) if idx < Int32(2 * p // 32) else Int32(_ldi32(cslot, (pval & Int32(16383)) + Int32(lane))) if Int32(lane) < kk0 else Int32(-1)
-                    dst = _ldi32(upos, 256 + idx)
-                    hl_v = _ldi32(hload, cs // Int32(s)) if cs >= Int32(0) else Int32(1 << 20)
-                    dealt = Uint32(0)
-                    if nb0 >= Int32(cfg.hyd_cf):
-                        am = Uint32(4294967295) if kk0 >= 32 else (Uint32(1) << Uint32(kk0)) - Uint32(1)
-                        rr = cs // Int32(s) if cs >= Int32(0) else Int32(-1)
-                        same_rank = match_any_sync_mask_u32(Uint32(4294967295), Uint32(rr))
-                        dup_rank = cs >= Int32(0) and cute.arch.popc(same_rank & am) > Uint32(1)
-                        if Uint32(cute.arch.vote_ballot_sync(dup_rank)) == Uint32(0):
-                            lo = Int32(cute.arch.warp_redux_sync(hl_v, 'min'))
-                            hi = lo + nb0 + Int32(1)
-                            while lo + Int32(1) < hi:
-                                mid = lo + hi >> Int32(1)
-                                fill = max(Int32(0), mid - hl_v) if cs >= Int32(0) else Int32(0)
-                                if Int32(cute.arch.warp_redux_sync(fill, 'add')) <= nb0:
-                                    lo = mid
-                                else:
-                                    hi = mid
-                            fill0 = max(Int32(0), lo - hl_v) if cs >= Int32(0) else Int32(0)
-                            base = Int32(cute.arch.warp_redux_sync(fill0, 'add'))
-                            boundary = Uint32(cute.arch.vote_ballot_sync(cs >= Int32(0) and hl_v <= lo))
-                            lord = Int32(cute.arch.popc(boundary & (Uint32(1) << lane) - Uint32(1)))
-                            w_cnt = fill0 + (Int32(1) if cs >= Int32(0) and hl_v <= lo and (lord < nb0 - base) else Int32(0))
-                            inc = w_cnt
-                            for off in (1, 2, 4, 8, 16):
-                                xv = Int32(cute.arch.shuffle_sync_up(inc, offset=off, mask=-1, mask_and_clamp=0))
-                                if Int32(lane) >= Int32(off):
-                                    inc += xv
-                            pos = inc - w_cnt
-                            u = Int32(0)
-                            while u < w_cnt:
-                                uf = Uint16(32768) if (pos + u < ex0 if cfg.split != 0 else pos + u == nb0 - Int32(1)) else Uint16(0)
-                                st_shared_u16(hplaced + dst + pos + u, Uint32(cs) | Uint32(uf))
-                                u += Int32(1)
-                            if cs >= Int32(0):
-                                hload[cs // Int32(s)] = hl_v + w_cnt
-                            dealt = Uint32(1)
-                    if dealt == Uint32(0):
-                        ce = Int32(cs | hl_v << Int32(10)) if cs >= Int32(0) else Int32(2147483647)
-                        fw = Int32(0)
-                        u = Int32(0)
-                        while u < nb0:
-                            w_min = Int32(cute.arch.warp_redux_sync(ce, 'min'))
-                            if ce == w_min:
-                                ce += Int32(1 << 10)
-                                fw += Int32(1)
-                                uf = Uint16(32768) if (u < ex0 if cfg.split != 0 else u == nb0 - Int32(1)) else Uint16(0)
-                                st_shared_u16(hplaced + dst + u, Uint32(w_min & Int32(1023)) | Uint32(uf))
-                            u += Int32(1)
-                        if cs >= Int32(0) and fw > Int32(0):
-                            hload[cs // Int32(s)] = hl_v + fw
-                bar_warp_sync()
-                sync_aligned(512, 1)
-                wv += Int32(1)
-                go = wv < _ldi32(hsc, 20)
-        elif warp == Uint32(0):
-            dst = Int32(0)
-            pval = _ldi32(epk, 0)
-            cs = _ldi32(clane, Int32(lane))
-            flat_all = nmv <= Int32(2 * p // 32)
-            i = Int32(0)
-            go = i < nmv
-            while go:
-                kk0 = pval >> Int32(14) & Int32(63)
-                nb0 = pval >> Int32(20) & Int32(63)
-                ex0 = Int32(Uint32(pval) >> Uint32(26)) if cfg.split != 0 else Int32(0)
-                cs_n = Int32(-1)
-                pn = pval
-                if flat_all:
-                    i1 = min(i + Int32(1), nmv - Int32(1))
-                    pn = _ldi32(epk, i1)
-                    cs_n = _ldi32(clane, i1 * 32 + Int32(lane))
-                elif i + Int32(1) < nmv:
-                    pn = _ldi32(epk, i + Int32(1))
-                    cs_n = _ldi32(clane, (i + Int32(1)) * 32 + Int32(lane)) if i + Int32(1) < Int32(2 * p // 32) else Int32(_ldi32(cslot, (pn & Int32(16383)) + Int32(lane))) if Int32(lane) < pn >> Int32(14) & Int32(63) else Int32(-1)
-                hl_v = _ldi32(hload, cs // Int32(s)) if cs >= Int32(0) else Int32(1 << 20)
-                dealt = Uint32(0)
-                if nb0 >= Int32(cfg.hyd_cf):
-                    am = Uint32(4294967295) if kk0 >= 32 else (Uint32(1) << Uint32(kk0)) - Uint32(1)
-                    rr = cs // Int32(s) if cs >= Int32(0) else Int32(-1)
-                    same_rank = match_any_sync_mask_u32(Uint32(4294967295), Uint32(rr))
-                    dup_rank = cs >= Int32(0) and cute.arch.popc(same_rank & am) > Uint32(1)
-                    if Uint32(cute.arch.vote_ballot_sync(dup_rank)) == Uint32(0):
-                        lo = Int32(cute.arch.warp_redux_sync(hl_v, 'min'))
-                        hi = lo + nb0 + Int32(1)
-                        while lo + Int32(1) < hi:
-                            mid = lo + hi >> Int32(1)
-                            fill = max(Int32(0), mid - hl_v) if cs >= Int32(0) else Int32(0)
-                            if Int32(cute.arch.warp_redux_sync(fill, 'add')) <= nb0:
-                                lo = mid
-                            else:
-                                hi = mid
-                        fill0 = max(Int32(0), lo - hl_v) if cs >= Int32(0) else Int32(0)
-                        base = Int32(cute.arch.warp_redux_sync(fill0, 'add'))
-                        boundary = Uint32(cute.arch.vote_ballot_sync(cs >= Int32(0) and hl_v <= lo))
-                        lord = Int32(cute.arch.popc(boundary & (Uint32(1) << lane) - Uint32(1)))
-                        w_cnt = fill0 + (Int32(1) if cs >= Int32(0) and hl_v <= lo and (lord < nb0 - base) else Int32(0))
-                        inc = w_cnt
-                        for off in (1, 2, 4, 8, 16):
-                            xv = Int32(cute.arch.shuffle_sync_up(inc, offset=off, mask=-1, mask_and_clamp=0))
-                            if Int32(lane) >= Int32(off):
-                                inc += xv
-                        pos = inc - w_cnt
-                        u = Int32(0)
-                        while u < w_cnt:
-                            uf = Uint16(32768) if (pos + u < ex0 if cfg.split != 0 else pos + u == nb0 - Int32(1)) else Uint16(0)
-                            st_shared_u16(hplaced + dst + pos + u, Uint32(cs) | Uint32(uf))
-                            u += Int32(1)
-                        if cs >= Int32(0):
-                            hload[cs // Int32(s)] = hl_v + w_cnt
-                        dealt = Uint32(1)
-                if dealt == Uint32(0):
-                    ce = Int32(cs | hl_v << Int32(10)) if cs >= Int32(0) else Int32(2147483647)
-                    am = Uint32(4294967295) if kk0 >= 32 else (Uint32(1) << Uint32(kk0)) - Uint32(1)
-                    u = Int32(0)
-                    while u < nb0:
-                        w_min = Int32(cute.arch.warp_redux_sync(ce, 'min', am))
-                        if ce == w_min:
-                            ce += Int32(1 << 10)
-                            uf = Uint16(32768) if (u < ex0 if cfg.split != 0 else u == nb0 - Int32(1)) else Uint16(0)
-                            st_shared_u16(hplaced + dst + u, Uint32(w_min & Int32(1023)) | Uint32(uf))
-                        u += Int32(1)
-                    if cs >= Int32(0):
-                        hload[cs // Int32(s)] = ce >> Int32(10)
-                cs = cs_n
-                pval = pn
-                dst += nb0
-                i += Int32(1)
-                go = i < nmv
-            if lane == Uint32(0):
-                st_volatile_shared_s32(hsc + 1, dst)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        nu0 = min(ld_volatile_shared_s32(hsc + 1), Int32(cfg.max_u))
-        gct = cute.recast_ptr(sm_base + smem['oadd'], dtype=Uint32)
-        ws1 = tid
-        while ws1 < Uint32(p):
-            gct[ws1] = Uint32(0)
-            ws1 += Uint32(cfg.plan_threads)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        i_iter = Int32(tid)
-        while i_iter < nu0:
-            hp = Uint32(ld_shared_u16(hplaced + i_iter))
-            extra = Uint32(1)
-            if hp & Uint32(32768) != Uint32(0):
-                extra += Uint32(1 << 16 if cfg.split != 0 else 1 << 30)
-            atom_shared_add_u32(gct + (hp & Uint32(32767)), extra)
-            i_iter += Int32(cfg.plan_threads)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        ws2 = tid
-        while ws2 < Uint32(p):
-            gc = Int32(gct[ws2])
-            got = gc & Int32(65535) if cfg.split != 0 else gc & Int32(1073741823)
-            if cfg.split != 0 and got > Int32(0):
-                ne = Int32(_ldu32(counts, _ldi32(phy, ws2)))
-                nbs = (ne + Int32(bm - 1)) // Int32(bm)
-                q[ws2] += got * (ne // nbs) + (gc >> Int32(16))
-            elif got > Int32(0):
-                ne = Int32(_ldu32(counts, _ldi32(phy, ws2)))
-                nbs = (ne + Int32(bm - 1)) // Int32(bm)
-                if gc & Int32(1 << 30) != Int32(0):
-                    y[ws2] += got - Int32(1)
-                    pf[ws2] = Int32(1)
-                    q[ws2] += (got - Int32(1)) * Int32(bm) + ne - (nbs - Int32(1)) * Int32(bm)
-                else:
-                    y[ws2] += got
-                    q[ws2] += got * Int32(bm)
-            ws2 += Uint32(cfg.plan_threads)
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        self._general_repair(sm_base, tid, lane, warp)
+        rs_acc = Int32(0)
+        ti = tid
+        while ti < u_krep:
+            ne_l = _ldu32(counts, ld_shared_u16(u_e + ti))
+            nb_l = (ne_l + Uint32(bm - 1)) // Uint32(bm) if ne_l > Uint32(0) else Uint32(0)
+            csh[ti] = Int32(nb_l)
+            oadd[ti] = Int32(ne_l)
+            rs_acc += Int32(nb_l)
+            ti += Uint32(cfg.plan_threads)
+        rs_w = Int32(cute.arch.warp_redux_sync(rs_acc, 'add'))
+        if lane == Uint32(0):
+            atom_shared_add_u32(cute.recast_ptr(s_warm, dtype=Uint32), Uint32(rs_w))
+        if tid >= Uint32(r) and tid < Uint32(64 if r > 32 else 32):
+            T0[tid] = Int32(0)
+            din2[tid] = Int32(0)
+        sync_aligned(cfg.plan_threads, 1)
 
-    @cute.jit
-    def _general_repair(self, sm_base: cute.Pointer, tid: Uint32, lane: Uint32, warp: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        ogids = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        plist_base = sm_base + smem['plist']
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        y = cute.recast_ptr(sm_base + smem['y'], dtype=Int32)
-        pf = cute.recast_ptr(sm_base + smem['pf'], dtype=Int32)
-        rm = cute.recast_ptr(sm_base + smem['rm'], dtype=Int32)
-        T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        a_de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Int32)
-        a_dr2 = cute.recast_ptr(sm_base + smem['dr2'], dtype=Int32)
-        a_ds1b = cute.recast_ptr(sm_base + smem['ds1b'], dtype=Int32)
-        hplaced = cute.recast_ptr(sm_base + smem['cnt'], dtype=Uint16)
-        a_din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
-        a_dip = cute.recast_ptr(sm_base + smem['dip'], dtype=Int32)
-        hsc = cute.recast_ptr(sm_base + smem['emask'], dtype=Int32)
-        csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
-        upos = cute.recast_ptr(plist_base, dtype=Int32)
-        hload = T
-        ucnt = dk2
-        mord = csh
-        useq = a_de1
-        frk = T0
-        bpar = a_din2
-        bdep = a_dip
-        erm = ogids
-        nmv = ld_volatile_shared_s32(hsc + 0)
+        r0 = lane
+        r1 = lane + Uint32(32)
         if warp == Uint32(0):
-            nu = min(ld_volatile_shared_s32(hsc + 1), Int32(cfg.max_u))
-            lb = max((ld_volatile_shared_s32(hsc + 25) + ld_volatile_shared_s32(hsc + 1) + Int32(r - 1)) // Int32(r), ld_volatile_shared_s32(hsc + 24))
-            atlb = Uint32(0)
-            pass_idx = Int32(0)
-            ref_go = pass_idx < Int32(cfg.hyd_refine)
-            while ref_go:
-                top = Int32(0)
-                rr = Int32(lane)
-                while rr < Int32(r):
-                    top = max(top, _ldi32(hload, rr))
-                    rr += Int32(32)
-                for off in (16, 8, 4, 2, 1):
-                    top = max(top, Int32(cute.arch.shuffle_sync_bfly(top, offset=off, mask=-1, mask_and_clamp=31)))
-                if top <= lb:
-                    atlb = Uint32(1)
-                    ref_go = False
-                else:
-                    f0 = Uint32(cute.arch.vote_ballot_sync(Int32(lane) < Int32(r) and _ldi32(hload, lane) + Int32(1) < top))
-                    f1 = Uint32(0)
-                    if cutlass.const_expr(r > 32):
-                        f1 = Uint32(cute.arch.vote_ballot_sync(Int32(lane) + Int32(32) < Int32(r) and _ldi32(hload, min(Int32(lane) + Int32(32), Int32(r - 1))) + Int32(1) < top))
-                    fr = Uint64(f0) | Uint64(f1) << Uint64(32)
-                    pos = Int32(0)
-                    moved = Int32(0)
-                    pos_go = pos < nu
-                    while pos_go:
-                        i = pos + Int32(lane)
-                        s_idx = Int32(-1)
-                        s2 = Int32(-1)
-                        if i < nu:
-                            s_idx = Int32(ld_shared_u16(hplaced + i)) & Int32(32767)
-                            if _ldi32(hload, s_idx // Int32(s)) == top:
-                                expert = _ldi32(phy, s_idx)
-                                oo = _ldi32(eoff, expert)
-                                em = _ldu64(erm, expert)
-                                if em != Uint64(0):
-                                    m = em & fr
-                                    if m != Uint64(0):
-                                        low_bit = m & ~m + Uint64(1)
-                                        s2 = Int32(_ldi32(cslot, oo + Int32(popcll_u64(em & low_bit - Uint64(1)))))
-                                else:
-                                    kk = _ldi32(ecnt, expert)
-                                    j = Int32(0)
-                                    j_go = j < kk
-                                    while j_go:
-                                        c = _ldi32(cslot, oo + j)
-                                        if _ldi32(hload, c // Int32(s)) + Int32(1) < top:
-                                            s2 = c
-                                            j_go = False
-                                        else:
-                                            j += Int32(1)
-                                            j_go = j < kk
-                        bal = Uint32(cute.arch.vote_ballot_sync(s2 >= Int32(0)))
-                        if bal == Uint32(0):
-                            pos += Int32(32)
-                            pos_go = pos < nu
-                        else:
-                            fi = Int32(warp_first_set_bit(bal))
-                            ai = pos + fi
-                            as_ = Int32(cute.arch.shuffle_sync(s_idx, fi))
-                            as2 = Int32(cute.arch.shuffle_sync(s2, fi))
-                            if lane == Uint32(0):
-                                part = ld_shared_u16(hplaced + ai) & Uint32(32768) != Uint32(0)
-                                amt = Int32(0)
-                                if cfg.split == 0:
-                                    if part:
-                                        pf[as_] = Int32(0)
-                                        pf[as2] = Int32(1)
-                                    else:
-                                        y[as_] -= Int32(1)
-                                        y[as2] += Int32(1)
-                                if cfg.split != 0:
-                                    ne_u = Uint32(_ldu32(counts, _ldi32(phy, as_)))
-                                    nb_u = (ne_u + Uint32(bm - 1)) // Uint32(bm)
-                                    amt = Int32(fast_udiv_u32(ne_u, nb_u)) + (Int32(1) if part else Int32(0))
-                                else:
-                                    amt = _ldi32(rm, as_) if part else Int32(bm)
-                                q[as_] -= amt
-                                q[as2] += amt
-                                hload[as_ // Int32(s)] -= Int32(1)
-                                hload[as2 // Int32(s)] += Int32(1)
-                                hplaced[ai] = Uint16(ld_shared_u16(hplaced + ai) & Uint32(32768) | Uint32(as2))
-                            bar_warp_sync()
-                            f0 = Uint32(cute.arch.vote_ballot_sync(Int32(lane) < Int32(r) and _ldi32(hload, lane) + Int32(1) < top))
-                            f1 = Uint32(0)
-                            if cutlass.const_expr(r > 32):
-                                f1 = Uint32(cute.arch.vote_ballot_sync(Int32(lane) + Int32(32) < Int32(r) and _ldi32(hload, min(Int32(lane) + Int32(32), Int32(r - 1))) + Int32(1) < top))
-                            fr = Uint64(f0) | Uint64(f1) << Uint64(32)
-                            moved = Int32(1)
-                            pos = ai + Int32(1)
-                            pos_go = pos < nu
-                    if Uint32(cute.arch.vote_ballot_sync(moved != Int32(0))) == Uint32(0):
-                        ref_go = False
-                    else:
-                        pass_idx += Int32(1)
-                        ref_go = pass_idx < Int32(cfg.hyd_refine)
-            if atlb == Uint32(0):
-                top0 = Int32(0)
-                rr = Int32(lane)
-                while rr < Int32(r):
-                    top0 = max(top0, _ldi32(hload, rr))
-                    rr += Int32(32)
-                for off in (16, 8, 4, 2, 1):
-                    top0 = max(top0, Int32(cute.arch.shuffle_sync_bfly(top0, offset=off, mask=-1, mask_and_clamp=31)))
-                atlb = Uint32(1) if top0 <= lb else Uint32(0)
+            b0_f = _ldi32(T0, r0)
+            b1_f = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+            fm0 = Int32(cute.arch.warp_redux_sync(max(b0_f, b1_f), 'max'))
+            fs0 = Int32(cute.arch.warp_redux_sync(b0_f + b1_f, 'add'))
+            lb_true = max(fm0, (fs0 + _ldi32(s_warm, 0) + Int32(r - 1)) // Int32(r))
             if lane == Uint32(0):
-                st_volatile_shared_s32(hsc + 26, lb)
-                st_volatile_shared_s32(hsc + 27, Int32(atlb))
-            if cutlass.const_expr(not cfg.hyd_graph_bfs):
-                rr = Int32(lane)
-                while rr < Int32(r):
-                    ucnt[rr] = Int32(0)
-                    rr += Int32(32)
-                bar_warp_sync()
-                i0 = Int32(0)
-                i0_go = i0 < (Int32(0) if atlb != Uint32(0) else nu)
-                while i0_go:
-                    i = i0 + Int32(lane)
-                    act = i < nu
-                    rr2 = (Int32(ld_shared_u16(hplaced + i)) & Int32(32767)) // Int32(s) if act else Int32(-1)
-                    am = Uint32(cute.arch.vote_ballot_sync(act))
-                    match = match_any_sync_mask_u32(am, Uint32(rr2)) if act else Uint32(0)
-                    lt = match & (Uint32(1) << lane) - Uint32(1)
-                    cr = _ldi32(ucnt, rr2) if act else Int32(0)
-                    bar_warp_sync()
-                    if act:
-                        upos[i] = cr + Int32(cute.arch.popc(lt))
-                        if Int32(warp_first_set_bit(match)) == Int32(lane):
-                            ucnt[rr2] = cr + Int32(cute.arch.popc(match))
-                    bar_warp_sync()
-                    i0 += Int32(32)
-                    i0_go = i0 < (Int32(0) if atlb != Uint32(0) else nu)
-                rr = Int32(lane)
-                while rr < Int32(r):
-                    useq[rr] = _ldi32(ucnt, rr)
-                    rr += Int32(32)
-                bar_warp_sync()
-        bar_warp_sync()
-        sync_aligned(512, 1)
-        if cutlass.const_expr(cfg.hyd_graph_bfs):
-            self._general_bfs_graph(sm_base, tid, lane, warp)
-        else:
-            self._general_bfs_walk(sm_base, tid, lane, warp)
+                s_nb[0] = lb_true
+        sync_aligned(cfg.plan_threads, 1)
 
-    @cute.jit
-    def _general_bfs_graph(self, sm_base: cute.Pointer, tid: Uint32, lane: Uint32, warp: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        ogids = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        plist_base = sm_base + smem['plist']
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        y = cute.recast_ptr(sm_base + smem['y'], dtype=Int32)
-        pf = cute.recast_ptr(sm_base + smem['pf'], dtype=Int32)
-        rm = cute.recast_ptr(sm_base + smem['rm'], dtype=Int32)
-        T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        a_de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Int32)
-        a_dr2 = cute.recast_ptr(sm_base + smem['dr2'], dtype=Int32)
-        a_ds1b = cute.recast_ptr(sm_base + smem['ds1b'], dtype=Int32)
-        hplaced = cute.recast_ptr(sm_base + smem['cnt'], dtype=Uint16)
-        a_din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
-        a_dip = cute.recast_ptr(sm_base + smem['dip'], dtype=Int32)
-        hsc = cute.recast_ptr(sm_base + smem['emask'], dtype=Int32)
-        ckey = cute.recast_ptr(sm_base + smem['ckey'], dtype=Int32)
-        csh = cute.recast_ptr(sm_base + smem['csh'], dtype=Int32)
-        epk = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
-        upos = cute.recast_ptr(plist_base, dtype=Int32)
-        bedge = cute.recast_ptr(plist_base + cfg.max_u * 4, dtype=Uint32)
-        hload = T
-        mord = csh
-        useq = a_de1
-        frk = T0
-        bpar = a_din2
-        bdep = a_dip
-        bparu = a_dr2
-        fseq = a_ds1b
-        erm = ogids
-        clane = ckey
-        s_lb = ld_volatile_shared_s32(hsc + 26)
-        if ld_volatile_shared_s32(hsc + 27) == Int32(0):
-            nua = min(ld_volatile_shared_s32(hsc + 1), Int32(cfg.max_u))
-            r_iter = Int32(tid)
-            while r_iter < Int32(r):
-                bedge[r_iter] = Uint32(0)
-                bedge[r_iter + r] = Uint32(0)
-                r_iter += Int32(cfg.plan_threads)
-            bar_warp_sync()
-            sync_aligned(512, 1)
-            i_iter = Int32(tid)
-            while i_iter < nua:
-                s_idx = Int32(ld_shared_u16(hplaced + i_iter)) & Int32(32767)
-                ra = s_idx // Int32(s)
-                expert = _ldi32(phy, s_idx)
-                em = Uint32(_ldu64(erm, expert))
-                if em == Uint32(0):
-                    oo = _ldi32(eoff, expert)
-                    kk = _ldi32(ecnt, expert)
-                    cj = Int32(0)
-                    cj_go = cj < kk
-                    while cj_go:
-                        em |= Uint32(1) << Uint32(_ldi32(cslot, oo + cj)) // Uint32(s)
-                        cj += Int32(1)
-                        cj_go = cj < kk
-                upos[i_iter] = Int32(em)
-                clane[i_iter] = expert
-                if i_iter < Int32(p):
-                    ne_u = Uint32(_ldu32(counts, s_idx))
-                    nb_u = (ne_u + Uint32(bm - 1)) // Uint32(bm)
-                    mord[i_iter] = Int32(fast_udiv_u32(ne_u, nb_u)) + (Int32(1) if ld_shared_u16(hplaced + i_iter) & Uint32(32768) != Uint32(0) else Int32(0))
-                pos = Uint32(atom_shared_add_u32(bedge + (r + ra), Uint32(1)))
-                if pos < Uint32(32):
-                    bedge[64 + ra * 33 + Int32(pos)] = Uint32(i_iter) | Uint32(s_idx) << Uint32(10) | Uint32(expert) << Uint32(20)
-                    atom_shared_or_u32(bedge + ra, em)
-                i_iter += Int32(cfg.plan_threads)
-            bar_warp_sync()
-            sync_aligned(512, 1)
-            if warp == Uint32(0):
-                ovf = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and _ldu32(bedge, r + Int32(lane)) > Uint32(32)))
-                if ovf != Uint32(0):
-                    if lane < Uint32(r):
-                        bedge[r + Int32(lane)] = Uint32(0)
-                    bar_warp_sync()
-                    i0 = Int32(0)
-                    i0_go = i0 < nua
-                    while i0_go:
-                        i = i0 + Int32(lane)
-                        act = i < nua
-                        s0 = Int32(ld_shared_u16(hplaced + i)) & Int32(32767) if act else Int32(0)
-                        ra = s0 // Int32(s) if act else Int32(-1)
-                        am = Uint32(cute.arch.vote_ballot_sync(act))
-                        match = match_any_sync_mask_u32(am, Uint32(ra)) if act else Uint32(0)
-                        cnt0 = _ldu32(bedge, r + ra) if act else Uint32(0)
-                        bar_warp_sync()
-                        if act:
-                            pos = cnt0 + Uint32(cute.arch.popc(match & (Uint32(1) << lane) - Uint32(1)))
-                            if pos < Uint32(32):
-                                bedge[64 + ra * 33 + Int32(pos)] = Uint32(i) | Uint32(s0) << Uint32(10) | Uint32(_ldi32(clane, i)) << Uint32(20)
-                            if Int32(warp_first_set_bit(match)) == Int32(lane):
-                                bedge[r + ra] = cnt0 + Uint32(cute.arch.popc(match))
-                        bar_warp_sync()
-                        i0 += Int32(32)
-                        i0_go = i0 < nua
-                if lane < Uint32(r):
-                    bedge[r + Int32(lane)] = min(_ldu32(bedge, r + Int32(lane)), Uint32(32))
-                if lane == Uint32(0):
-                    hsc[28] = Int32(-1) if ovf != Uint32(0) else Int32(0)
-            bar_warp_sync()
-            sync_aligned(512, 1)
-            it = Int32(0)
-            it_go = it < Int32(cfg.hyd_aug)
-            while it_go:
-                if warp == Uint32(0):
-                    dirty = Uint32(ld_volatile_shared_s32(hsc + 28))
-                    if dirty != Uint32(0):
-                        if lane < Uint32(r) and dirty >> lane & Uint32(1) != Uint32(0):
-                            cntr = Int32(_ldu32(bedge, r + Int32(lane)))
-                            mm = Uint32(0)
-                            j = Int32(0)
-                            j_go = j < cntr
-                            while j_go:
-                                mm |= Uint32(_ldi32(upos, _ldu32(bedge, 64 + Int32(lane) * 33 + j) & Uint32(1023)))
-                                j += Int32(1)
-                                j_go = j < cntr
-                            bedge[Int32(lane)] = mm
-                        bar_warp_sync()
-                        if lane == Uint32(0):
-                            st_volatile_shared_s32(hsc + 28, Int32(0))
-                    top = _ldi32(hload, lane) if lane < Uint32(r) else Int32(0)
-                    for off in (16, 8, 4, 2, 1):
-                        top = max(top, Int32(cute.arch.shuffle_sync_bfly(top, offset=off, mask=-1, mask_and_clamp=31)))
-                    if top <= s_lb:
-                        if lane == Uint32(0):
-                            st_volatile_shared_s32(hsc + 29, Int32(-1))
-                    else:
-                        peak = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and _ldi32(hload, lane) == top))
-                        low = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and _ldi32(hload, lane) <= top - Int32(2)))
-                        used = Uint32(0)
-                        ne_cnt = Int32(0)
-                        ch_cnt = Int32(0)
-                        hop1 = Uint32(cute.arch.vote_ballot_sync(lane < Uint32(r) and peak >> lane & Uint32(1) != Uint32(0) and (_ldu32(bedge, lane) & low != Uint32(0))))
-                        hop_go = hop1 != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt < Int32(cfg.plan_warps)) and (ch_cnt < Int32(cfg.hyd_aug) - it)
-                        while hop_go:
-                            a_idx = Int32(warp_first_set_bit(hop1))
-                            hop1 &= ~(Uint32(1) << a_idx)
-                            cand = _ldu32(bedge, a_idx) & low & ~used
-                            if cand != Uint32(0):
-                                b_idx = Int32(warp_first_set_bit(cand))
+        # Phase B & C: 8-warp CSR constructive waterfill + 6-pass live-bitmask 1..3-hop repair + 8-warp apply.
+        if warp < Uint32(8):
+            lb_true = _ldi32(s_nb, 0)
+            if _ldi32(s_warm, 0) > Int32(0):
+                w_base = Uint32(0)
+                while w_base < u_krep:
+                    i = w_base + warp
+                    snap_b0 = _ldi32(T0, r0)
+                    snap_b1 = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+                    rd0 = Uint32(min(Int32(15), max(Int32(0), _ldi32(din2, r0)))) if r0 < Uint32(r) else Uint32(15)
+                    rd1 = Uint32(min(Int32(15), max(Int32(0), _ldi32(din2, r1)))) if r1 < Uint32(r) else Uint32(15)
+                    active_i = False
+                    nb = Int32(0)
+                    rm = Uint64(0)
+                    is_deg2 = False
+                    ra = Uint32(0)
+                    rb = Uint32(0)
+                    wa_2 = Int32(0)
+                    wb_2 = Int32(0)
+                    has0 = False
+                    has1 = False
+                    w0 = Uint32(0)
+                    w1 = Uint32(0)
+                    if i < u_krep:
+                        nb = _ldi32(csh, i)
+                        if nb > Int32(0):
+                            active_i = True
+                            rm = self._rmask64(u_rmask, i)
+                            deg_i = popcll_u64(rm)
+                            if deg_i == Uint32(2):
+                                is_deg2 = True
                                 if lane == Uint32(0):
-                                    frk[ne_cnt] = Int32(a_idx << 8 | b_idx)
-                                    hload[a_idx] -= Int32(1)
-                                    hload[b_idx] += Int32(1)
-                                bar_warp_sync()
-                                used |= Uint32(1) << a_idx | Uint32(1) << b_idx
-                                peak &= ~(Uint32(1) << a_idx)
-                                low &= ~(Uint32(1) << b_idx)
-                                ne_cnt += Int32(1)
-                                ch_cnt += Int32(1)
-                            hop_go = hop1 != Uint32(0) and low & ~used != Uint32(0) and (ne_cnt < Int32(cfg.plan_warps)) and (ch_cnt < Int32(cfg.hyd_aug) - it)
-                        if peak & ~used != Uint32(0) and low & ~used != Uint32(0) and (ch_cnt < Int32(cfg.hyd_aug) - it) and (ne_cnt < Int32(cfg.plan_warps)):
-                            frontier = peak & ~used
-                            visited = frontier | used
-                            max_lv = Int32(0)
-                            lvl = Int32(0)
-                            lvl_go = lvl < Int32(cfg.hyd_depth)
-                            while lvl_go:
-                                lvl_go = frontier != Uint32(0)
-                                disc = Uint32(0)
-                                if lvl_go:
-                                    if lane == Uint32(0):
-                                        fseq[lvl] = Int32(frontier)
-                                    active = lane < Uint32(r) and frontier >> lane & Uint32(1) != Uint32(0)
-                                    out = _ldu32(bedge, lane) if active else Uint32(0)
-                                    for off in (16, 8, 4, 2, 1):
-                                        out |= Uint32(cute.arch.shuffle_sync_bfly(out, offset=off, mask=-1, mask_and_clamp=31))
-                                    disc = out & ~visited
-                                    lvl_go = disc != Uint32(0)
-                                if lvl_go:
-                                    t_hit = disc & low & ~used
-                                    if lane == Uint32(0):
-                                        bdep[lvl] = Int32(t_hit)
-                                    max_lv = lvl + Int32(1)
-                                    lvl_go = t_hit == Uint32(0)
-                                if lvl_go:
-                                    visited |= disc
-                                    frontier = disc
-                                    lvl += Int32(1)
-                                    lvl_go = lvl < Int32(cfg.hyd_depth)
-                            bar_warp_sync()
-                            tl = Int32(1)
-                            tl_go = tl <= max_lv and ch_cnt < Int32(cfg.hyd_aug) - it and (ne_cnt + tl <= Int32(cfg.plan_warps))
-                            while tl_go:
-                                tmask = Uint32(_ldi32(bdep, tl - Int32(1))) & ~used
-                                tm_go = tmask != Uint32(0) and ch_cnt < Int32(cfg.hyd_aug) - it and (ne_cnt + tl <= Int32(cfg.plan_warps))
-                                while tm_go:
-                                    term = Int32(warp_first_set_bit(tmask))
-                                    tmask &= ~(Uint32(1) << term)
-                                    b_cur = term
-                                    first_a = Int32(0)
-                                    ok_path = Uint32(1)
-                                    pmask = Uint32(1) << term
-                                    lvl2 = tl
-                                    lvl2_go = lvl2 >= Int32(1)
-                                    while lvl2_go:
-                                        pfront = Uint32(_ldi32(fseq, lvl2 - Int32(1))) & ~used & ~pmask
-                                        pred = lane < Uint32(r) and pfront >> lane & Uint32(1) != Uint32(0) and (_ldu32(bedge, lane) >> b_cur & Uint32(1) != Uint32(0))
-                                        pm = Uint32(cute.arch.vote_ballot_sync(pred))
-                                        if pm == Uint32(0):
-                                            ok_path = Uint32(0)
-                                            lvl2_go = False
+                                    ra = ffsll_minus1(rm)
+                                    rb = ffsll_minus1(rm & ~(Uint64(1) << Uint64(ra)))
+                                    ba = _ldi32(T0, ra)
+                                    bb = _ldi32(T0, rb)
+                                    dda = _ldi32(din2, ra)
+                                    ddb = _ldi32(din2, rb)
+                                    if nb == Int32(1):
+                                        if ba < bb or (ba == bb and dda <= ddb):
+                                            wa_2 = Int32(1)
                                         else:
-                                            a_idx = Int32(warp_first_set_bit(pm))
-                                            if lane == Uint32(0):
-                                                bpar[lvl2 - Int32(1)] = Int32(a_idx << 8 | b_cur)
-                                            first_a = a_idx
-                                            pmask |= Uint32(1) << a_idx
-                                            b_cur = a_idx
-                                            lvl2 -= Int32(1)
-                                            lvl2_go = lvl2 >= Int32(1)
-                                    bar_warp_sync()
-                                    if ok_path != Uint32(0):
-                                        if lane == Uint32(0):
-                                            k_idx = Int32(0)
-                                            while k_idx < tl:
-                                                frk[ne_cnt + k_idx] = _ldi32(bpar, k_idx)
-                                                k_idx += Int32(1)
-                                            hload[first_a] -= Int32(1)
-                                            hload[term] += Int32(1)
-                                        bar_warp_sync()
-                                        used |= pmask
-                                        ne_cnt += tl
-                                        ch_cnt += Int32(1)
-                                    tm_go = tmask != Uint32(0) and ch_cnt < Int32(cfg.hyd_aug) - it and (ne_cnt + tl <= Int32(cfg.plan_warps))
-                                tl += Int32(1)
-                                tl_go = tl <= max_lv and ch_cnt < Int32(cfg.hyd_aug) - it and (ne_cnt + tl <= Int32(cfg.plan_warps))
-                        if lane == Uint32(0):
-                            st_volatile_shared_s32(hsc + 29, Int32(-1) if ch_cnt == Int32(0) else ne_cnt)
-                            st_volatile_shared_s32(hsc + 23, ch_cnt)
-                bar_warp_sync()
-                sync_aligned(512, 1)
-                ne_tot = ld_volatile_shared_s32(hsc + 29)
-                if ne_tot <= Int32(0):
-                    it_go = False
-                else:
-                    it += min(Int32(16), ld_volatile_shared_s32(hsc + 23))
-                    w_act = Uint32(1) if Int32(warp) < ne_tot else Uint32(0)
-                    w_a = Int32(0)
-                    w_b = Int32(0)
-                    w_i = Int32(-1)
-                    w_we = Int32(0)
-                    w_s = Int32(0)
-                    w_s2 = Int32(0)
-                    w_amt = Int32(0)
-                    if w_act != Uint32(0):
-                        ed = _ldi32(frk, warp)
-                        w_a = ed >> Int32(8)
-                        w_b = ed & Int32(255)
-                        cnta = min(Int32(_ldu32(bedge, r + w_a)), Int32(32))
-                        myunit = Int32(-1)
-                        mye = Int32(0)
-                        mypos = Int32(0)
-                        myslot = Int32(-1)
-                        valid = cnta < Int32(0)
-                        if Int32(lane) < cnta:
-                            mypos = Int32(lane)
-                            mypk = _ldu32(bedge, 64 + w_a * 33 + Int32(lane))
-                            myunit = Int32(mypk & Uint32(1023))
-                            myslot = Int32(mypk >> Uint32(10) & Uint32(1023))
-                            mye = Int32(mypk >> Uint32(20))
-                            valid = Uint32(_ldi32(upos, myunit)) >> Uint32(w_b) & Uint32(1) != Uint32(0)
-                        ukey = Uint32(1) << Uint32(16) | Uint32(myunit) if valid else Uint32(2147483647)
-                        best = Uint32(cute.arch.warp_redux_sync(ukey, 'umin'))
-                        winners = Uint32(cute.arch.vote_ballot_sync(valid and ukey == best))
-                        if winners != Uint32(0):
-                            wl = Int32(warp_first_set_bit(winners))
-                            w_i = Int32(cute.arch.shuffle_sync(myunit, wl))
-                            w_we = Int32(cute.arch.shuffle_sync(mye, wl))
-                            pos0 = Int32(cute.arch.shuffle_sync(mypos, wl))
-                            w_s = Int32(cute.arch.shuffle_sync(myslot, wl))
-                            oo = _ldi32(eoff, w_we)
-                            kk = _ldi32(ecnt, w_we)
-                            cm = Int32(lane) < kk and Uint32(_ldi32(cslot, oo + Int32(lane))) // Uint32(s) == Uint32(w_b)
-                            cl = Int32(warp_first_set_bit(Uint32(cute.arch.vote_ballot_sync(cm))))
-                            w_s2 = Int32(cute.arch.shuffle_sync(Int32(_ldi32(cslot, oo + Int32(lane))) if Int32(lane) == cl else Int32(0), cl))
-                            if lane == Uint32(0):
-                                part = ld_shared_u16(hplaced + w_i) & Uint32(32768) != Uint32(0)
-                                if cfg.split == 0:
-                                    if part:
-                                        pf[w_s] = Int32(0)
+                                            wb_2 = Int32(1)
+                                    elif bm <= Int32(16) and nb == Int32(2) and ba + Int32(2) <= lb_true and ba <= bb:
+                                        wa_2 = Int32(2)
+                                    elif bm <= Int32(16) and nb == Int32(2) and bb + Int32(2) <= lb_true and bb < ba:
+                                        wb_2 = Int32(2)
+                                    elif ba <= bb:
+                                        d_step = min(nb, bb - ba)
+                                        r_rem = nb - d_step
+                                        wa_2 = d_step + (r_rem >> Int32(1))
+                                        wb_2 = r_rem >> Int32(1)
+                                        if (r_rem & Int32(1)) != Int32(0):
+                                            if ba + wa_2 < bb + wb_2 or (ba + wa_2 == bb + wb_2 and dda <= ddb):
+                                                wa_2 += Int32(1)
+                                            else:
+                                                wb_2 += Int32(1)
                                     else:
-                                        y[w_s] -= Int32(1)
-                                if cfg.split != 0:
-                                    if w_i < Int32(p):
-                                        w_amt = _ldi32(mord, w_i)
-                                    else:
-                                        ne_u = Uint32(_ldu32(counts, _ldi32(phy, w_s)))
-                                        nb_u = (ne_u + Uint32(bm - 1)) // Uint32(bm)
-                                        w_amt = Int32(fast_udiv_u32(ne_u, nb_u)) + (Int32(1) if part else Int32(0))
-                                else:
-                                    w_amt = _ldi32(rm, w_s) if part else Int32(bm)
-                                q[w_s] -= w_amt
-                                ca = _ldu32(bedge, r + w_a) - Uint32(1)
-                                bedge[64 + w_a * 33 + pos0] = _ldu32(bedge, 64 + w_a * 33 + Int32(ca))
-                                bedge[r + w_a] = ca
-                        else:
-                            w_act = Uint32(0)
-                    bar_warp_sync()
-                    sync_aligned(512, 1)
-                    if w_act != Uint32(0) and lane == Uint32(0) and (w_i >= Int32(0)):
-                        part = ld_shared_u16(hplaced + w_i) & Uint32(32768) != Uint32(0)
-                        if cfg.split == 0:
-                            if part:
-                                pf[w_s2] = Int32(1)
+                                        d_step = min(nb, ba - bb)
+                                        r_rem = nb - d_step
+                                        wb_2 = d_step + (r_rem >> Int32(1))
+                                        wa_2 = r_rem >> Int32(1)
+                                        if (r_rem & Int32(1)) != Int32(0):
+                                            if bb + wb_2 < ba + wa_2 or (bb + wb_2 == ba + wa_2 and ddb < dda):
+                                                wb_2 += Int32(1)
+                                            else:
+                                                wa_2 += Int32(1)
                             else:
-                                y[w_s2] += Int32(1)
-                        q[w_s2] += w_amt
-                        hplaced[w_i] = Uint16(ld_shared_u16(hplaced + w_i) & Uint32(32768) | Uint32(w_s2))
-                        cbn = _ldu32(bedge, r + w_b)
-                        if cbn < Uint32(32):
-                            bedge[64 + w_b * 33 + Int32(cbn)] = Uint32(w_i) | Uint32(w_s2) << Uint32(10) | Uint32(w_we) << Uint32(20)
-                            bedge[r + w_b] = cbn + Uint32(1)
-                            bedge[w_b] |= Uint32(_ldi32(upos, w_i))
-                        atom_shared_or_u32(cute.recast_ptr(hsc + 28, dtype=Uint32), Uint32(1) << w_a)
-                    bar_warp_sync()
-                    sync_aligned(512, 1)
-                    it_go = it < Int32(cfg.hyd_aug)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                                has0 = r0 < Uint32(r) and ((rm >> Uint64(r0)) & Uint64(1)) != Uint64(0)
+                                has1 = r1 < Uint32(r) and ((rm >> Uint64(r1)) & Uint64(1)) != Uint64(0)
+                                rem_u = nb
+                                pour_go = bm <= Int32(16)
+                                for _pick_it in cutlass.range_constexpr(4):
+                                    if pour_go and rem_u > Int32(0):
+                                        cb0 = snap_b0 + Int32(w0)
+                                        cb1 = snap_b1 + Int32(w1)
+                                        u0_ok = has0 and (cb0 < lb_true)
+                                        u1_ok = has1 and (cb1 < lb_true)
+                                        nw0 = Uint32(0) if w0 > Uint32(0) else Uint32(1)
+                                        nw1 = Uint32(0) if w1 > Uint32(0) else Uint32(1)
+                                        c0 = ((Uint32(min(2047, max(0, cb0))) << Uint32(11)) | (nw0 << Uint32(10)) | (rd0 << Uint32(6)) | r0) if u0_ok else Uint32(0xffffffff)
+                                        c1 = ((Uint32(min(2047, max(0, cb1))) << Uint32(11)) | (nw1 << Uint32(10)) | (rd1 << Uint32(6)) | r1) if u1_ok else Uint32(0xffffffff)
+                                        gmin = Uint32(cute.arch.warp_redux_sync(min(c0, c1), 'umin'))
+                                        if gmin == Uint32(0xffffffff):
+                                            pour_go = False
+                                        else:
+                                            win = gmin & Uint32(63)
+                                            cb_w = Int32(gmin >> Uint32(11))
+                                            wi_lane = w1 if (win & Uint32(32)) != Uint32(0) else w0
+                                            wi_w = Uint32(cute.arch.shuffle_sync(wi_lane, win & Uint32(31)))
+                                            take = Int32(2) if (rem_u >= Int32(2) and wi_w == Uint32(0) and cb_w + Int32(2) <= lb_true) else Int32(1)
+                                            if r0 == win:
+                                                w0 += Uint32(take)
+                                            if r1 == win:
+                                                w1 += Uint32(take)
+                                            rem_u -= take
+                                if rem_u == Int32(1):
+                                    cb0 = snap_b0 + Int32(w0)
+                                    cb1 = snap_b1 + Int32(w1)
+                                    nw0 = Uint32(0) if w0 > Uint32(0) else Uint32(1)
+                                    nw1 = Uint32(0) if w1 > Uint32(0) else Uint32(1)
+                                    c0 = ((Uint32(min(32767, max(0, cb0))) << Uint32(11)) | (nw0 << Uint32(10)) | (rd0 << Uint32(6)) | r0) if has0 else Uint32(0xffffffff)
+                                    c1 = ((Uint32(min(32767, max(0, cb1))) << Uint32(11)) | (nw1 << Uint32(10)) | (rd1 << Uint32(6)) | r1) if has1 else Uint32(0xffffffff)
+                                    win = Uint32(cute.arch.warp_redux_sync(min(c0, c1), 'umin')) & Uint32(63)
+                                    if r0 == win:
+                                        w0 += Uint32(1)
+                                    if r1 == win:
+                                        w1 += Uint32(1)
+                                elif rem_u > Int32(1):
+                                    cb0 = snap_b0 + Int32(w0)
+                                    cb1 = snap_b1 + Int32(w1)
+                                    lo = Int32(cute.arch.warp_redux_sync(
+                                        min(cb0 if has0 else Int32(0x3fffffff),
+                                            cb1 if has1 else Int32(0x3fffffff)), 'min'))
+                                    hi = lo + rem_u + Int32(1)
+                                    while hi - lo > Int32(1):
+                                        mid = lo + ((hi - lo) >> Int32(1))
+                                        s_add = (max(Int32(0), mid - cb0) if has0 else Int32(0)) + \
+                                                (max(Int32(0), mid - cb1) if has1 else Int32(0))
+                                        if Int32(cute.arch.warp_redux_sync(s_add, 'add')) <= rem_u:
+                                            lo = mid
+                                        else:
+                                            hi = mid
+                                    bw0 = max(Int32(0), lo - cb0) if has0 else Int32(0)
+                                    bw1 = max(Int32(0), lo - cb1) if has1 else Int32(0)
+                                    rem_b = rem_u - Int32(cute.arch.warp_redux_sync(bw0 + bw1, 'add'))
+                                    elig0 = has0 and (cb0 <= lo)
+                                    elig1 = has1 and (cb1 <= lo)
+                                    opn0 = (Int32(w0) + bw0) > Int32(0)
+                                    opn1 = (Int32(w1) + bw1) > Int32(0)
+                                    g0 = (Uint64(cute.arch.vote_ballot_sync(elig1 and opn1)) << Uint64(32)) | \
+                                         Uint64(cute.arch.vote_ballot_sync(elig0 and opn0))
+                                    g1 = (Uint64(cute.arch.vote_ballot_sync(elig1 and not opn1)) << Uint64(32)) | \
+                                         Uint64(cute.arch.vote_ballot_sync(elig0 and not opn0))
+                                    p0 = Int32(popcll_u64(g0))
+                                    m0 = (Uint64(1) << Uint64(r0)) - Uint64(1)
+                                    m1 = ((Uint64(1) << Uint64(r1)) - Uint64(1)) if r1 < Uint32(64) else Uint64(0xffffffffffffffff)
+                                    ord0 = Int32(popcll_u64(g0 & m0)) if opn0 else (p0 + Int32(popcll_u64(g1 & m0)))
+                                    ord1 = Int32(popcll_u64(g0 & m1)) if opn1 else (p0 + Int32(popcll_u64(g1 & m1)))
+                                    w0 += Uint32(bw0 + (Int32(1) if (elig0 and ord0 < rem_b) else Int32(0)))
+                                    w1 += Uint32(bw1 + (Int32(1) if (elig1 and ord1 < rem_b) else Int32(0)))
+                    sync_aligned(256, 4)
+                    if active_i:
+                        u_base = ld_shared_u16(u_eoff + i)
+                        if is_deg2:
+                            if lane == Uint32(0):
+                                if wa_2 > Int32(0):
+                                    u_blk[u_base] = Uint32(wa_2)
+                                    atom_shared_add_u32(cute.recast_ptr(T0 + ra, dtype=Uint32), Uint32(wa_2))
+                                if wb_2 > Int32(0):
+                                    u_blk[u_base + Uint32(1)] = Uint32(wb_2)
+                                    atom_shared_add_u32(cute.recast_ptr(T0 + rb, dtype=Uint32), Uint32(wb_2))
+                                atom_shared_sub_u32(cute.recast_ptr(din2 + ra, dtype=Uint32), Uint32(1))
+                                atom_shared_sub_u32(cute.recast_ptr(din2 + rb, dtype=Uint32), Uint32(1))
+                        else:
+                            if has0:
+                                if w0 > Uint32(0):
+                                    ord_u0 = popcll_u64(rm & ((Uint64(1) << Uint64(r0)) - Uint64(1)))
+                                    u_blk[u_base + ord_u0] = w0
+                                    atom_shared_add_u32(cute.recast_ptr(T0 + r0, dtype=Uint32), w0)
+                                atom_shared_sub_u32(cute.recast_ptr(din2 + r0, dtype=Uint32), Uint32(1))
+                            if has1:
+                                if w1 > Uint32(0):
+                                    ord_u1 = popcll_u64(rm & ((Uint64(1) << Uint64(r1)) - Uint64(1)))
+                                    u_blk[u_base + ord_u1] = w1
+                                    atom_shared_add_u32(cute.recast_ptr(T0 + r1, dtype=Uint32), w1)
+                                atom_shared_sub_u32(cute.recast_ptr(din2 + r1, dtype=Uint32), Uint32(1))
+                    sync_aligned(256, 4)
+                    w_base += Uint32(8)
 
-    @cute.jit
-    def _general_bfs_walk(self, sm_base: cute.Pointer, tid: Uint32, lane: Uint32, warp: Uint32) -> None:
-        """Per-round augmentation without the graph pre-pass (former lines 1390-1526)."""
-        cfg = self.cfg
-        (p, r, e, s) = (cfg.ps, cfg.rs, cfg.es, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        counts = cute.recast_ptr(sm_base + smem['counts'], dtype=Uint32)
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        ogids = cute.recast_ptr(sm_base + smem['ogids'], dtype=Uint64)
-        plist_base = sm_base + smem['plist']
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        y = cute.recast_ptr(sm_base + smem['y'], dtype=Int32)
-        pf = cute.recast_ptr(sm_base + smem['pf'], dtype=Int32)
-        rm = cute.recast_ptr(sm_base + smem['rm'], dtype=Int32)
-        T0 = cute.recast_ptr(sm_base + smem['T0'], dtype=Int32)
-        T = cute.recast_ptr(sm_base + smem['T'], dtype=Int32)
-        dk2 = cute.recast_ptr(sm_base + smem['dk2'], dtype=Int32)
-        a_de1 = cute.recast_ptr(sm_base + smem['de1'], dtype=Int32)
-        a_dr2 = cute.recast_ptr(sm_base + smem['dr2'], dtype=Int32)
-        a_ds1b = cute.recast_ptr(sm_base + smem['ds1b'], dtype=Int32)
-        hplaced = cute.recast_ptr(sm_base + smem['cnt'], dtype=Uint16)
-        a_din2 = cute.recast_ptr(sm_base + smem['din2'], dtype=Int32)
-        a_dip = cute.recast_ptr(sm_base + smem['dip'], dtype=Int32)
-        hsc = cute.recast_ptr(sm_base + smem['emask'], dtype=Int32)
-        ckey = cute.recast_ptr(sm_base + smem['ckey'], dtype=Int32)
-        epk = cute.recast_ptr(sm_base + smem['oadd'], dtype=Int32)
-        upos = cute.recast_ptr(plist_base, dtype=Int32)
-        bedge = cute.recast_ptr(plist_base + cfg.max_u * 4, dtype=Uint32)
-        hload = T
-        useq = a_de1
-        frk = T0
-        bpar = a_din2
-        bdep = a_dip
-        bparu = a_dr2
-        fseq = a_ds1b
-        erm = ogids
-        clane = ckey
-        s_lb = ld_volatile_shared_s32(hsc + 26)
-        nua = min(ld_volatile_shared_s32(hsc + 1), Int32(cfg.max_u))
-        it = Int32(0)
-        it_go = it < Int32(cfg.hyd_aug)
-        while it_go:
-            if warp == Uint32(0):
-                top = Int32(0)
-                rr = Int32(lane)
-                while rr < Int32(r):
-                    top = max(top, _ldi32(hload, rr))
-                    rr += Int32(32)
-                for off in (16, 8, 4, 2, 1):
-                    top = max(top, Int32(cute.arch.shuffle_sync_bfly(top, offset=off, mask=-1, mask_and_clamp=31)))
-                r0 = Int32(lane)
-                r1 = r0 + Int32(32)
-                src0 = r0 < Int32(r) and _ldi32(hload, r0) == top
-                src1 = r1 < Int32(r) and _ldi32(hload, r1) == top
-                sm0 = Uint32(cute.arch.vote_ballot_sync(src0))
-                sm1 = Uint32(cute.arch.vote_ballot_sync(src1))
-                if r0 < Int32(r):
-                    f0 = Int32(cute.arch.popc(sm0 & (Uint32(1) << lane) - Uint32(1))) if src0 else Int32(-1)
-                    bpar[r0] = Int32(-1) if src0 else Int32(-2)
-                    bdep[r0] = Int32(0) if src0 else Int32(-1)
-                    fseq[r0] = f0
-                    if f0 >= Int32(0):
-                        frk[f0] = r0
-                if r1 < Int32(r):
-                    f1 = Int32(cute.arch.popc(sm0)) + Int32(cute.arch.popc(sm1 & (Uint32(1) << lane) - Uint32(1))) if src1 else Int32(-1)
-                    bpar[r1] = Int32(-1) if src1 else Int32(-2)
-                    bdep[r1] = Int32(0) if src1 else Int32(-1)
-                    fseq[r1] = f1
-                    if f1 >= Int32(0):
-                        frk[f1] = r1
-                if lane == Uint32(0):
-                    st_volatile_shared_s32(hsc + 10, top)
-                    st_volatile_shared_s32(hsc + 2, Int32(-1))
-                    st_volatile_shared_s32(hsc + 3, Int32(0))
-                    st_volatile_shared_s32(hsc + 11, Int32(0))
-                    st_volatile_shared_s32(hsc + 12, Int32(cute.arch.popc(sm0)) + Int32(cute.arch.popc(sm1)))
-                    st_volatile_shared_s32(hsc + 27, Int32(1) if top <= s_lb else Int32(0))
-                bar_warp_sync()
-                q0 = Int32(lane)
-                q1 = q0 + Int32(32)
-                if q0 < Int32(r):
-                    bedge[q0] = Uint32(4294967295)
-                if q1 < Int32(r):
-                    bedge[q1] = Uint32(4294967295)
-                u0 = Uint32(cute.arch.vote_ballot_sync(q0 < Int32(r) and _ldi32(bpar, min(q0, Int32(r) - 1)) == Int32(-2)))
-                u1 = Uint32(cute.arch.vote_ballot_sync(q1 < Int32(r) and _ldi32(bpar, min(q1, Int32(r) - 1)) == Int32(-2)))
-                if lane == Uint32(0):
-                    hsc[28] = Int32(u0)
-                    hsc[29] = Int32(u1)
-            bar_warp_sync()
-            sync_aligned(512, 1)
-            if ld_volatile_shared_s32(hsc + 27) != Int32(0):
-                it_go = False
-            else:
-                lvl = Int32(0)
-                lvl_go = lvl < Int32(cfg.hyd_depth)
-                while lvl_go:
-                    lvl_go = ld_volatile_shared_s32(hsc + 2) < Int32(0)
-                    if lvl_go:
-                        fb = ld_volatile_shared_s32(hsc + 10)
-                        qn = ld_volatile_shared_s32(hsc + 11)
-                        unv = Uint64(Uint32(_ldi32(hsc, 28))) | Uint64(Uint32(_ldi32(hsc, 29))) << Uint64(32)
-                        i = Int32(warp) * 32 + Int32(lane)
-                        i_go = i < nua
-                        while i_go:
-                            s_idx = Int32(ld_shared_u16(hplaced + i)) & Int32(32767)
-                            ra = s_idx // Int32(s)
-                            fs = _ldi32(fseq, ra)
-                            skip = fs < fb or fs >= qn
-                            if skip:
-                                pass
-                            else:
-                                expert = _ldi32(phy, s_idx)
-                                oo = _ldi32(eoff, expert)
-                                kk = _ldi32(ecnt, expert)
-                                pre = Uint32(fs) << Uint32(26) | Uint32(_ldi32(upos, i)) << Uint32(16) | Uint32(i)
-                                em = _ldu64(erm, expert)
-                                if em != Uint64(0):
-                                    m = em & unv & ~(Uint64(1) << Uint32(ra))
-                                    m_go = m != Uint64(0)
-                                    while m_go:
-                                        b_idx = Int32(ffsll_minus1(m))
-                                        atom_shared_min_u32(bedge + b_idx, pre | Uint32(popcll_u64(em & (Uint64(1) << Uint32(b_idx)) - Uint64(1))) << Uint32(11))
-                                        m &= m - Uint64(1)
-                                        m_go = m != Uint64(0)
-                                else:
-                                    cj = Int32(0)
-                                    cj_go = cj < kk
-                                    while cj_go:
-                                        s2 = _ldi32(cslot, oo + cj)
-                                        b_idx = s2 // Int32(s)
-                                        if b_idx != ra and _ldi32(bpar, b_idx) == Int32(-2):
-                                            atom_shared_min_u32(bedge + b_idx, pre | Uint32(cj) << Uint32(11))
-                                        cj += Int32(1)
-                                        cj_go = cj < kk
-                            i += Int32(512)
-                            i_go = i < nua
-                        bar_warp_sync()
-                        sync_aligned(512, 1)
-                        if warp == Uint32(0):
-                            top_w = ld_volatile_shared_s32(hsc + 10)
-                            r0 = Int32(lane)
-                            r1 = r0 + Int32(32)
-                            e0 = _ldu32(bedge, r0) if r0 < Int32(r) else Uint32(4294967295)
-                            e1 = _ldu32(bedge, r1) if r1 < Int32(r) else Uint32(4294967295)
-                            if e0 != Uint32(4294967295):
-                                i_d = Int32(e0 & Uint32(2047))
-                                cj_d = Int32(e0 >> Uint32(11) & Uint32(31))
-                                bpar[r0] = _ldi32(frk, Int32(e0 >> Uint32(26)))
-                                bdep[r0] = lvl + Int32(1)
-                                bparu[r0] = Int32(i_d << 11 | _ldi32(cslot, _ldi32(eoff, _ldi32(phy, Int32(ld_shared_u16(hplaced + i_d)) & Int32(32767))) + cj_d))
-                            if e1 != Uint32(4294967295):
-                                i_d = Int32(e1 & Uint32(2047))
-                                cj_d = Int32(e1 >> Uint32(11) & Uint32(31))
-                                bpar[r1] = _ldi32(frk, Int32(e1 >> Uint32(26)))
-                                bdep[r1] = lvl + Int32(1)
-                                bparu[r1] = Int32(i_d << 11 | _ldi32(cslot, _ldi32(eoff, _ldi32(phy, Int32(ld_shared_u16(hplaced + i_d)) & Int32(32767))) + cj_d))
-                            fmin = Uint32(4294967295)
-                            if e0 != Uint32(4294967295) and _ldi32(hload, r0) <= top_w - Int32(2):
-                                fmin = e0
-                            if e1 != Uint32(4294967295) and _ldi32(hload, r1) <= top_w - Int32(2):
-                                fmin = min(fmin, e1)
-                            for off in (16, 8, 4, 2, 1):
-                                fmin = min(fmin, Uint32(cute.arch.shuffle_sync_bfly(fmin, offset=off, mask=-1, mask_and_clamp=31)))
-                            if fmin != Uint32(4294967295):
-                                ow0 = e0 == fmin
-                                ow1 = e1 == fmin
-                                ow = Uint32(cute.arch.vote_ballot_sync(ow0 or ow1))
-                                st_volatile_shared_s32(hsc + 2, Int32(cute.arch.shuffle_sync(r0 if ow0 else r1, Int32(warp_first_set_bit(ow)))))
-                            else:
-                                d0 = e0 != Uint32(4294967295)
-                                d1 = e1 != Uint32(4294967295)
-                                act = Uint32(cute.arch.vote_ballot_sync(d0 or d1))
-                                bth = Uint32(cute.arch.vote_ballot_sync(d0 and d1))
-                                if act == Uint32(0):
-                                    st_volatile_shared_s32(hsc + 3, Int32(1))
-                                else:
-                                    qn0 = qn
-                                    p0 = Int32(0)
-                                    p1 = Int32(0)
-                                    for j in cutlass.range_constexpr(32):
-                                        ka = Uint32(cute.arch.shuffle_sync(e0, j))
-                                        kb = Uint32(cute.arch.shuffle_sync(e1, j))
-                                        p0 += (Int32(1) if ka < e0 else Int32(0)) + (Int32(1) if kb < e0 else Int32(0))
-                                        p1 += (Int32(1) if ka < e1 else Int32(0)) + (Int32(1) if kb < e1 else Int32(0))
-                                    if d0:
-                                        fseq[r0] = qn0 + p0
-                                        frk[qn0 + p0] = r0
-                                    if d1:
-                                        fseq[r1] = qn0 + p1
-                                        frk[qn0 + p1] = r1
-                                    if lane == Uint32(0):
-                                        st_volatile_shared_s32(hsc + 11, qn0)
-                                        st_volatile_shared_s32(hsc + 12, qn0 + Int32(cute.arch.popc(act)) + Int32(cute.arch.popc(bth)))
-                            bar_warp_sync()
-                            q0 = Int32(lane)
-                            q1 = q0 + Int32(32)
-                            if q0 < Int32(r):
-                                bedge[q0] = Uint32(4294967295)
-                            if q1 < Int32(r):
-                                bedge[q1] = Uint32(4294967295)
-                            u0 = Uint32(cute.arch.vote_ballot_sync(q0 < Int32(r) and _ldi32(bpar, min(q0, Int32(r) - 1)) == Int32(-2)))
-                            u1 = Uint32(cute.arch.vote_ballot_sync(q1 < Int32(r) and _ldi32(bpar, min(q1, Int32(r) - 1)) == Int32(-2)))
-                            if lane == Uint32(0):
-                                hsc[28] = Int32(u0)
-                                hsc[29] = Int32(u1)
-                        bar_warp_sync()
-                        sync_aligned(512, 1)
-                        brk = ld_volatile_shared_s32(hsc + 2) >= Int32(0) or ld_volatile_shared_s32(hsc + 3) != Int32(0)
-                        if brk:
-                            lvl_go = False
-                        else:
-                            lvl += Int32(1)
-                            lvl_go = lvl < Int32(cfg.hyd_depth)
+            # Phase C: 6-pass live-bitmask 1..3-hop repair + 8-warp edge selection + 256-thread atomic apply.
+            k_r_mask64 = Uint64(0xffffffffffffffff) if r == 64 else ((Uint64(1) << Uint64(r)) - Uint64(1))
+            tgt_b = _ldi32(s_nb, 0)
+            rep_go = True
+            for _r_it in cutlass.range_constexpr(6):
+                if rep_go:
+                    cur_b0 = _ldi32(T0, r0) if r0 < Uint32(r) else Int32(0)
+                    cur_b1 = _ldi32(T0, r1) if r1 < Uint32(r) else Int32(0)
+                    top_b = Int32(cute.arch.warp_redux_sync(max(cur_b0, cur_b1), 'max'))
+                    if top_b <= tgt_b:
+                        rep_go = False
                     else:
-                        lvl_go = False
-                if ld_volatile_shared_s32(hsc + 2) < Int32(0):
-                    it_go = False
-                else:
-                    if warp == Uint32(0) and lane == Uint32(0):
-                        b = ld_volatile_shared_s32(hsc + 2)
-                        b_go = _ldi32(bpar, b) != Int32(-1)
-                        while b_go:
-                            pk = _ldi32(bparu, b)
-                            i_d = pk >> Int32(11)
-                            s2 = pk & Int32(2047)
-                            s_idx = Int32(ld_shared_u16(hplaced + i_d)) & Int32(32767)
-                            a2 = s_idx // Int32(s)
-                            part = ld_shared_u16(hplaced + i_d) & Uint32(32768) != Uint32(0)
-                            amt = Int32(0)
-                            if cfg.split == 0:
-                                if part:
-                                    pf[s_idx] = Int32(0)
-                                    pf[s2] = Int32(1)
-                                else:
-                                    y[s_idx] -= Int32(1)
-                                    y[s2] += Int32(1)
-                            if cfg.split != 0:
-                                ne_u = Uint32(_ldu32(counts, _ldi32(phy, s_idx)))
-                                nb_u = (ne_u + Uint32(bm - 1)) // Uint32(bm)
-                                amt = Int32(fast_udiv_u32(ne_u, nb_u)) + (Int32(1) if part else Int32(0))
+                        if tid < Uint32(r):
+                            adj64[tid] = Uint64(0)
+                        sync_aligned(256, 4)
+                        u = tid
+                        while u < u_urep:
+                            if _ldu32(u_blk, u) > Uint32(0):
+                                info = _ldu32(u_egid, u)
+                                ei = info >> Uint32(16)
+                                r_src = (info & Uint32(0xffff)) // Uint32(s)
+                                atom_shared_or_u64(adj64 + r_src, self._rmask64(u_rmask, ei) & ~(Uint64(1) << Uint64(r_src)))
+                            u += Uint32(256)
+                        sync_aligned(256, 4)
+                        if warp == Uint32(0):
+                            ne_cnt = Int32(0)
+                            tgt_w = tgt_b
+                            lo_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and cur_b0 < tgt_w))
+                            lo_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and cur_b1 < tgt_w))
+                            low64 = (Uint64(lo_m1) << Uint64(32)) | Uint64(lo_m0)
+                            if low64 == Uint64(0):
+                                tgt_w = top_b - Int32(1)
+                                lo_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and cur_b0 < tgt_w))
+                                lo_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and cur_b1 < tgt_w))
+                                low64 = (Uint64(lo_m1) << Uint64(32)) | Uint64(lo_m0)
+                            if low64 != Uint64(0) and top_b > tgt_w:
+                                pt_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and cur_b0 == top_b))
+                                pt_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and cur_b1 == top_b))
+                                pk_top64 = (Uint64(pt_m1) << Uint64(32)) | Uint64(pt_m0)
+                                pk_m0 = Uint32(cute.arch.vote_ballot_sync(r0 < Uint32(r) and cur_b0 > tgt_w))
+                                pk_m1 = Uint32(cute.arch.vote_ballot_sync(r1 < Uint32(r) and cur_b1 > tgt_w))
+                                pk64 = (Uint64(pk_m1) << Uint64(32)) | Uint64(pk_m0)
+                                a0 = _ldu64(adj64, r0) if r0 < Uint32(r) else Uint64(0)
+                                a1 = _ldu64(adj64, r1) if r1 < Uint32(r) else Uint64(0)
+                                nl64 = k_r_mask64 & ~(pk64 | low64)
+                                used = Uint64(0)
+                                # 1-hop matching
+                                pk1_it = (Uint64(cute.arch.vote_ballot_sync(((pk64 >> Uint64(r1)) & Uint64(1)) != Uint64(0) and (a1 & low64) != Uint64(0))) << Uint64(32)) | \
+                                         Uint64(cute.arch.vote_ballot_sync(((pk64 >> Uint64(r0)) & Uint64(1)) != Uint64(0) and (a0 & low64) != Uint64(0)))
+                                while pk1_it != Uint64(0) and (low64 & ~used) != Uint64(0) and ne_cnt < Int32(32):
+                                    pk1_hi = pk1_it & pk_top64
+                                    cand_p = pk1_hi if pk1_hi != Uint64(0) else pk1_it
+                                    p_idx = ffsll_minus1(cand_p)
+                                    pk1_it &= ~(Uint64(1) << Uint64(p_idx))
+                                    if ((used >> Uint64(p_idx)) & Uint64(1)) == Uint64(0):
+                                        cd = _ldu64(adj64, p_idx) & low64 & ~used
+                                        if cd != Uint64(0):
+                                            b_idx = ffsll_minus1(cd)
+                                            used |= (Uint64(1) << Uint64(p_idx)) | (Uint64(1) << Uint64(b_idx))
+                                            if lane == Uint32(0):
+                                                de1[ne_cnt] = (p_idx << Uint32(8)) | b_idx
+                                            ne_cnt += Int32(1)
+                                # 2-hop matching
+                                can1 = (Uint64(cute.arch.vote_ballot_sync(((nl64 >> Uint64(r1)) & Uint64(1)) != Uint64(0) and ((used >> Uint64(r1)) & Uint64(1)) == Uint64(0) and (a1 & low64 & ~used) != Uint64(0))) << Uint64(32)) | \
+                                       Uint64(cute.arch.vote_ballot_sync(((nl64 >> Uint64(r0)) & Uint64(1)) != Uint64(0) and ((used >> Uint64(r0)) & Uint64(1)) == Uint64(0) and (a0 & low64 & ~used) != Uint64(0)))
+                                pk2_it = (Uint64(cute.arch.vote_ballot_sync(((pk64 >> Uint64(r1)) & Uint64(1)) != Uint64(0) and ((used >> Uint64(r1)) & Uint64(1)) == Uint64(0) and (a1 & can1) != Uint64(0))) << Uint64(32)) | \
+                                         Uint64(cute.arch.vote_ballot_sync(((pk64 >> Uint64(r0)) & Uint64(1)) != Uint64(0) and ((used >> Uint64(r0)) & Uint64(1)) == Uint64(0) and (a0 & can1) != Uint64(0)))
+                                while pk2_it != Uint64(0) and (low64 & ~used) != Uint64(0) and ne_cnt + Int32(2) <= Int32(32):
+                                    pk2_hi = pk2_it & pk_top64
+                                    cand_p = pk2_hi if pk2_hi != Uint64(0) else pk2_it
+                                    p_idx = ffsll_minus1(cand_p)
+                                    pk2_it &= ~(Uint64(1) << Uint64(p_idx))
+                                    if ((used >> Uint64(p_idx)) & Uint64(1)) == Uint64(0):
+                                        mc = _ldu64(adj64, p_idx) & can1 & ~used
+                                        done_m = False
+                                        while mc != Uint64(0) and not done_m:
+                                            m_idx = ffsll_minus1(mc)
+                                            mc &= mc - Uint64(1)
+                                            bc = _ldu64(adj64, m_idx) & low64 & ~used
+                                            if bc != Uint64(0):
+                                                b_idx = ffsll_minus1(bc)
+                                                used |= (Uint64(1) << Uint64(p_idx)) | (Uint64(1) << Uint64(m_idx)) | (Uint64(1) << Uint64(b_idx))
+                                                if lane == Uint32(0):
+                                                    de1[ne_cnt] = (p_idx << Uint32(8)) | m_idx
+                                                    de1[ne_cnt + Int32(1)] = (m_idx << Uint32(8)) | b_idx
+                                                ne_cnt += Int32(2)
+                                                done_m = True
+                                # 3-hop matching
+                                if ne_cnt == Int32(0):
+                                    hop3_go = True
+                                    while hop3_go and ne_cnt + Int32(3) <= Int32(32) and (pk64 & ~used) != Uint64(0) and (low64 & ~used) != Uint64(0):
+                                        live_low = low64 & ~used
+                                        live_nl = nl64 & ~used
+                                        live_c1 = (Uint64(cute.arch.vote_ballot_sync(((live_nl >> Uint64(r1)) & Uint64(1)) != Uint64(0) and (a1 & live_low) != Uint64(0))) << Uint64(32)) | \
+                                                  Uint64(cute.arch.vote_ballot_sync(((live_nl >> Uint64(r0)) & Uint64(1)) != Uint64(0) and (a0 & live_low) != Uint64(0)))
+                                        if live_c1 == Uint64(0):
+                                            hop3_go = False
+                                        else:
+                                            live_nl2 = live_nl & ~live_c1
+                                            live_c2 = (Uint64(cute.arch.vote_ballot_sync(((live_nl2 >> Uint64(r1)) & Uint64(1)) != Uint64(0) and (a1 & live_c1) != Uint64(0))) << Uint64(32)) | \
+                                                      Uint64(cute.arch.vote_ballot_sync(((live_nl2 >> Uint64(r0)) & Uint64(1)) != Uint64(0) and (a0 & live_c1) != Uint64(0)))
+                                            if live_c2 == Uint64(0):
+                                                hop3_go = False
+                                            else:
+                                                rem_pk = pk64 & ~used
+                                                live_pk3 = (Uint64(cute.arch.vote_ballot_sync(((rem_pk >> Uint64(r1)) & Uint64(1)) != Uint64(0) and (a1 & live_c2) != Uint64(0))) << Uint64(32)) | \
+                                                           Uint64(cute.arch.vote_ballot_sync(((rem_pk >> Uint64(r0)) & Uint64(1)) != Uint64(0) and (a0 & live_c2) != Uint64(0)))
+                                                if live_pk3 == Uint64(0):
+                                                    hop3_go = False
+                                                else:
+                                                    p_idx = ffsll_minus1(live_pk3)
+                                                    u1 = ffsll_minus1(_ldu64(adj64, p_idx) & live_c2)
+                                                    u2 = ffsll_minus1(_ldu64(adj64, u1) & live_c1)
+                                                    b_idx = ffsll_minus1(_ldu64(adj64, u2) & live_low)
+                                                    used |= (Uint64(1) << Uint64(p_idx)) | (Uint64(1) << Uint64(u1)) | (Uint64(1) << Uint64(u2)) | (Uint64(1) << Uint64(b_idx))
+                                                    if lane == Uint32(0):
+                                                        de1[ne_cnt] = (p_idx << Uint32(8)) | u1
+                                                        de1[ne_cnt + Int32(1)] = (u1 << Uint32(8)) | u2
+                                                        de1[ne_cnt + Int32(2)] = (u2 << Uint32(8)) | b_idx
+                                                    ne_cnt += Int32(3)
+                            if lane == Uint32(0):
+                                s_warm[0] = ne_cnt
+                                s_nb[0] = tgt_w
+                        sync_aligned(256, 4)
+                        tgt_b = _ldi32(s_nb, 0)
+                        ne_cnt_s = _ldi32(s_warm, 0)
+                        if ne_cnt_s <= Int32(0):
+                            if tgt_b < top_b - Int32(1):
+                                tgt_b = top_b - Int32(1)
                             else:
-                                amt = _ldi32(rm, s_idx) if part else Int32(bm)
-                            q[s_idx] -= amt
-                            q[s2] += amt
-                            hload[a2] -= Int32(1)
-                            hload[b] += Int32(1)
-                            hplaced[i_d] = Uint16(ld_shared_u16(hplaced + i_d) & Uint32(32768) | Uint32(s2))
-                            upos[i_d] = _ldi32(useq, b)
-                            useq[b] += Int32(1)
-                            b = _ldi32(bpar, b)
-                            b_go = _ldi32(bpar, b) != Int32(-1)
-                    bar_warp_sync()
-                    sync_aligned(512, 1)
-                    it += Int32(1)
-                    it_go = it < Int32(cfg.hyd_aug)
-        bar_warp_sync()
-        sync_aligned(512, 1)
+                                rep_go = False
+                        else:
+                            # Step 3a (read-only on u_blk): 8 warps pick `(u_a, u_b)` per matched edge in parallel.
+                            m_idx = Int32(warp)
+                            while m_idx < ne_cnt_s:
+                                ab = _ldu32(de1, m_idx)
+                                a_r = ab >> Uint32(8)
+                                b_r = ab & Uint32(255)
+                                p_beg = ld_shared_u16(u_roff + a_r)
+                                p_end = ld_shared_u16(u_roff + a_r + Uint32(1))
+                                best_sc = Uint32(0xffffffff)
+                                best_pack = Uint32(0xffffffff)
+                                p_it = p_beg + lane
+                                while p_it < p_end:
+                                    rl = _ldu32(u_rlist, p_it)
+                                    ua = rl >> Uint32(16)
+                                    ti = rl & Uint32(0xffff)
+                                    wa_c = _ldu32(u_blk, ua)
+                                    if wa_c > Uint32(0):
+                                        rm_t = self._rmask64(u_rmask, ti)
+                                        if ((rm_t >> Uint64(b_r)) & Uint64(1)) != Uint64(0):
+                                            ord_b = popcll_u64(rm_t & ((Uint64(1) << Uint64(b_r)) - Uint64(1)))
+                                            ub = ld_shared_u16(u_eoff + ti) + ord_b
+                                            wb_c = _ldu32(u_blk, ub)
+                                            sc = ((Uint32(0) if wa_c == Uint32(1) else Uint32(1)) << Uint32(17)) | \
+                                                 ((Uint32(0) if wb_c > Uint32(0) else Uint32(1)) << Uint32(16)) | ti
+                                            if sc < best_sc:
+                                                best_sc = sc
+                                                best_pack = (ua << Uint32(16)) | ub
+                                    p_it += Uint32(32)
+                                w_sc = Uint32(cute.arch.warp_redux_sync(best_sc, 'umin'))
+                                w_mask = Uint32(cute.arch.vote_ballot_sync(w_sc != Uint32(0xffffffff) and best_sc == w_sc))
+                                if w_mask != Uint32(0):
+                                    wl = warp_first_set_bit(w_mask)
+                                    chosen = Uint32(cute.arch.shuffle_sync(best_pack, wl))
+                                    if lane == Uint32(0):
+                                        Bk[m_idx] = chosen
+                                elif lane == Uint32(0):
+                                    Bk[m_idx] = Uint32(0xffffffff)
+                                m_idx += Int32(8)
+                            sync_aligned(256, 4)
+                            # Step 3b: 256-thread atomic apply (4 shared atomics per matched edge).
+                            m_apply = Int32(tid)
+                            while m_apply < ne_cnt_s:
+                                chosen = _ldu32(Bk, m_apply)
+                                if chosen != Uint32(0xffffffff):
+                                    ab = _ldu32(de1, m_apply)
+                                    a_r = ab >> Uint32(8)
+                                    b_r = ab & Uint32(255)
+                                    ua = chosen >> Uint32(16)
+                                    ub = chosen & Uint32(0xffff)
+                                    atom_shared_sub_u32(u_blk + ua, Uint32(1))
+                                    atom_shared_add_u32(u_blk + ub, Uint32(1))
+                                    atom_shared_sub_u32(cute.recast_ptr(T0 + a_r, dtype=Uint32), Uint32(1))
+                                    atom_shared_add_u32(cute.recast_ptr(T0 + b_r, dtype=Uint32), Uint32(1))
+                                m_apply += Int32(256)
+                            sync_aligned(256, 4)
+        elif warp == Uint32(8):
+            target_hi = Uint32(cfg.dispatch_sms * cfg.rs)
+            w_beg = ld_shared_u16(u_roff + rank)
+            w_end = ld_shared_u16(u_roff + rank + Uint32(1))
+            w_it = w_beg + lane
+            while w_it < w_end:
+                u_loc = _ldu32(u_rlist, w_it) >> Uint32(16)
+                s_loc = (_ldu32(u_egid, u_loc) & Uint32(0xffff)) - rank * Uint32(s)
+                lsum = cute.recast_ptr(
+                    signals + cfg.off_recv_count_sum // 4 +
+                    (gen * Uint32(cfg.s) + s_loc) * Uint32(2), dtype=Uint64)
+                obs = ld_acquire_gpu_u64(lsum)
+                while Uint32(obs >> Uint64(32)) != target_hi:
+                    nanosleep_u32(Uint32(32))
+                    obs = ld_acquire_gpu_u64(lsum)
+                w_it += Uint32(32)
+        sync_aligned(cfg.plan_threads, 1)
 
-    @cute.jit
-    def _publish(self, sm_base: cute.Pointer, meta: cute.Pointer, signals: cute.Pointer, rank: Uint32, tid: Uint32, lane: Uint32, warp: Uint32, epoch: Uint32, use_lpub: Uint32) -> None:
-        cfg = self.cfg
-        (p, r, s) = (cfg.ps, cfg.rs, cfg.s)
-        bm = cfg.block_m
-        smem = cfg.smem
-        phy = cute.recast_ptr(sm_base + smem['phy'], dtype=Int32)
-        cslot = cute.recast_ptr(sm_base + smem['cslot'], dtype=Int32)
-        ecnt = cute.recast_ptr(sm_base + smem['ecnt'], dtype=Int32)
-        eoff = cute.recast_ptr(sm_base + smem['eoff'], dtype=Int32)
-        cst = cute.recast_ptr(sm_base + smem['cst'], dtype=Int32)
-        q = cute.recast_ptr(sm_base + smem['q'], dtype=Int32)
-        k_qb = cfg.qb
-        out_quota = signals + cfg.off_quota // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        out_start = signals + cfg.off_quota_start // 4 + (epoch & Uint32(1)) * Uint32(k_qb)
-        if cutlass.const_expr(cfg.lean_only):
-            publish = False
-        elif cutlass.const_expr(cfg.lean_capable):
-            publish = use_lpub == Uint32(0)
-        else:
-            publish = True
-        if publish:
-            pb = tid
-            while pb < Uint32(p):
-                o = _ldi32(cst, pb)
-                k = _ldi32(ecnt, _ldi32(phy, pb))
-                start = Int32(0)
-                j = Int32(0)
-                j_go = j < k
-                while j_go:
-                    c = _ldi32(cslot, o + j)
-                    qc = _ldi32(q, c)
-                    if c < Int32(pb):
-                        start += qc
-                    j += Int32(1)
-                    j_go = j < k
-                out_quota[pb] = Uint32(_ldi32(q, pb))
-                out_start[pb] = Uint32(start)
-                pb += Uint32(cfg.plan_threads)
-            if warp == Uint32(0):
-                lb = Uint32(0)
-                s_idx = lane
-                s_go = s_idx < Uint32(s)
-                while s_go:
-                    lb += (Uint32(_ldi32(q, rank * Uint32(s) + s_idx)) + Uint32(bm - 1)) // Uint32(bm)
-                    s_idx += Uint32(32)
-                    s_go = s_idx < Uint32(s)
-                my_blocks = Uint32(cute.arch.warp_redux_sync(lb, 'add'))
-                if lane == Uint32(0):
-                    st_global_u32(signals + cfg.off_routed_pool_blocks // 4, my_blocks)
-            bar_warp_sync()
-            sync_aligned(512, 1)
+        # Phase D: Zero all local non-fixed slots (covers passive same-rank copies in stock EPLB),
+        # then 16-warp critical-path self-rank active replica publication + immediate plan_ready release.
+        loc_z = tid
+        while loc_z < Uint32(s):
+            is_fx_z = ((_ldu32(emask, rank * Uint32(cfg.em_w) + (loc_z >> Uint32(5))) >> (loc_z & Uint32(31))) & Uint32(1)) != Uint32(0)
+            if not is_fx_z:
+                gs_z = rank * Uint32(s) + loc_z
+                oq[gs_z] = Uint32(0)
+                os_[gs_z] = Uint32(0)
+            loc_z += Uint32(cfg.plan_threads)
+        sync_aligned(cfg.plan_threads, 1)
+
+        p_beg = ld_shared_u16(u_roff + rank)
+        p_end = ld_shared_u16(u_roff + rank + Uint32(1))
+        p_it = p_beg + warp
+        rep_blk_local = Int32(0)
+        while p_it < p_end:
+            rl = _ldu32(u_rlist, p_it)
+            u_self = rl >> Uint32(16)
+            i = rl & Uint32(0xffff)
+            wi_self = _ldu32(u_blk, u_self)
+            nb_i = _ldi32(csh, i)
+            gs_self = _ldu32(u_egid, u_self) & Uint32(0xffff)
+            if nb_i > Int32(0) and wi_self > Uint32(0):
+                rm = self._rmask64(u_rmask, i)
+                u_base = ld_shared_u16(u_eoff + i)
+                has0 = r0 < Uint32(r) and ((rm >> Uint64(r0)) & Uint64(1)) != Uint64(0)
+                has1 = r1 < Uint32(r) and ((rm >> Uint64(r1)) & Uint64(1)) != Uint64(0)
+                wi0 = Int32(_ldu32(u_blk, u_base + popcll_u64(rm & ((Uint64(1) << Uint64(r0)) - Uint64(1))))) if has0 else Int32(0)
+                wi1 = Int32(_ldu32(u_blk, u_base + popcll_u64(rm & ((Uint64(1) << Uint64(r1)) - Uint64(1))))) if has1 else Int32(0)
+                rk0 = ((Uint32(_ldi32(T0, r0)) << Uint32(6)) | r0) if wi0 > Int32(0) else Uint32(0)
+                rk1 = ((Uint32(_ldi32(T0, r1)) << Uint32(6)) | r1) if wi1 > Int32(0) else Uint32(0)
+                r_max = Uint32(cute.arch.warp_redux_sync(max(rk0, rk1), 'max')) & Uint32(63)
+                ne_tot = _ldi32(oadd, i)
+                rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                qv0 = (((wi0 - Int32(1)) * bm + rem_t) if r0 == r_max else (wi0 * bm)) if wi0 > Int32(0) else Int32(0)
+                qv1 = (((wi1 - Int32(1)) * bm + rem_t) if r1 == r_max else (wi1 * bm)) if wi1 > Int32(0) else Int32(0)
+                pfx0 = qv0
+                pfx1 = qv1
+                for d in (1, 2, 4, 8, 16):
+                    u0 = Int32(cute.arch.shuffle_sync_up(pfx0, offset=d, mask=-1, mask_and_clamp=0))
+                    u1 = Int32(cute.arch.shuffle_sync_up(pfx1, offset=d, mask=-1, mask_and_clamp=0))
+                    if lane >= Uint32(d):
+                        pfx0 += u0
+                        pfx1 += u1
+                tot0 = Int32(cute.arch.shuffle_sync(pfx0, Uint32(31)))
+                if r0 == rank:
+                    oq[gs_self] = Uint32(qv0)
+                    os_[gs_self] = Uint32(pfx0 - qv0)
+                    if qv0 > Int32(0):
+                        rep_blk_local += (qv0 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+                elif r1 == rank:
+                    oq[gs_self] = Uint32(qv1)
+                    os_[gs_self] = Uint32(tot0 + pfx1 - qv1)
+                    if qv1 > Int32(0):
+                        rep_blk_local += (qv1 + Int32(cfg.block_m - 1)) // Int32(cfg.block_m)
+            elif lane == Uint32(0):
+                oq[gs_self] = Uint32(0)
+                os_[gs_self] = Uint32(0)
+            p_it += Uint32(cfg.plan_warps)
+        if cutlass.const_expr(cfg.auto_bm):
+            if (r0 == rank or r1 == rank) and rep_blk_local > Int32(0):
+                atom_shared_add_u32(cute.recast_ptr(s_prev, dtype=Uint32), Uint32(rep_blk_local))
+        sync_aligned(cfg.plan_threads, 1)
         if tid == Uint32(0):
-            if cutlass.const_expr(cfg.local_rep):
-                # Local deterministic replica rows: tid 0 waits for this rank's own
-                # scan idle warps to publish every replica slot's tagged count-sum
-                # (replacing the remote ECO_OWNER_GATE polling of the index warps).
-                gen = epoch & Uint32(1)
-                nf_self = ld_global_u32(meta + cfg.off_num_fixed + rank)
-                target_hi = Uint32(cfg.dispatch_sms * cfg.rs)
-                s_i = Uint32(nf_self)
-                s_go = s_i < Uint32(cfg.s)
-                while s_go:
-                    lsum = cute.recast_ptr(
-                        signals + cfg.off_recv_count_sum // 4 +
-                        (gen * Uint32(cfg.s) + s_i) * Uint32(2), dtype=Uint64)
-                    obs = _ldu64(lsum, 0)
-                    backoff = Uint32(32)
-                    w_go = Uint32(obs >> Uint64(32)) != target_hi
-                    while w_go:
-                        nanosleep_u32(backoff)
-                        backoff = min(backoff * Uint32(2), Uint32(512))
-                        obs = _ldu64(lsum, 0)
-                        w_go = Uint32(obs >> Uint64(32)) != target_hi
-                    ld_acquire_gpu_u64(lsum)
-                    s_i += Uint32(1)
-                    s_go = s_i < Uint32(cfg.s)
+            my_blocks = _ldu32(cute.recast_ptr(s_prev, dtype=Uint32), 0)
+            if not cutlass.const_expr(cfg.auto_bm):
+                my_blocks = _ldu32(cute.recast_ptr(T0 + rank, dtype=Uint32), 0)
+            st_global_u32(signals + cfg.off_routed_pool_blocks // 4, my_blocks)
             fence_gpu()
             st_release_gpu_u32(signals + cfg.off_plan_ready // 4, epoch + Uint32(1))
+
+        # Off-critical-path tail: dynamic copy masks + fixed & non-local quotas (including passive same-rank copies).
+        gs_f = tid
+        while gs_f < Uint32(p):
+            hr_f = gs_f // Uint32(s)
+            hl_f = gs_f % Uint32(s)
+            is_fx_f = ((_ldu32(emask, hr_f * Uint32(cfg.em_w) + (hl_f >> Uint32(5))) >> (hl_f & Uint32(31))) & Uint32(1)) != Uint32(0)
+            if is_fx_f:
+                oq[gs_f] = _ldu32(counts, _ldi32(phy, gs_f))
+                os_[gs_f] = Uint32(0)
+            elif hr_f != rank:
+                oq[gs_f] = Uint32(0)
+                os_[gs_f] = Uint32(0)
+            gs_f += Uint32(cfg.plan_threads)
+        sync_aligned(cfg.plan_threads, 1)
+        cm_stride = cfg.es if r <= 32 else 2 * cfg.es
+        dyn_cm = signals + cfg.off_dyn_copymask // 4 + gen * Uint32(cm_stride)
+        if cutlass.const_expr(cfg.emit_dyn_copymask):
+            e_i = tid
+            while e_i < Uint32(cfg.es):
+                if cutlass.const_expr(r <= 32):
+                    cm_e = ld_global_u32(meta + cfg.off_copymask + e_i)
+                    if Uint32(cute.arch.popc(cm_e)) <= Uint32(1):
+                        dyn_cm[e_i] = cm_e
+                else:
+                    cm_lo = ld_global_u32(meta + cfg.off_copymask + Uint32(2) * e_i)
+                    cm_hi = ld_global_u32(meta + cfg.off_copymask + Uint32(2) * e_i + Uint32(1))
+                    if Uint32(cute.arch.popc(cm_lo)) + Uint32(cute.arch.popc(cm_hi)) <= Uint32(1):
+                        dyn_cm[Uint32(2) * e_i] = cm_lo
+                        dyn_cm[Uint32(2) * e_i + Uint32(1)] = cm_hi
+                e_i += Uint32(cfg.plan_threads)
+
+        table_u32 = signals + cfg.off_eco_counts // 4 + gen * Uint32(cfg.rs * cfg.cnt_row_words)
+        i = warp
+        while i < u_krep:
+            e_rep = ld_shared_u16(u_e + i)
+            nb_i = _ldi32(csh, i)
+            rm = self._rmask64(u_rmask, i)
+            u_base = ld_shared_u16(u_eoff + i)
+            has0 = r0 < Uint32(r) and ((rm >> Uint64(r0)) & Uint64(1)) != Uint64(0)
+            has1 = r1 < Uint32(r) and ((rm >> Uint64(r1)) & Uint64(1)) != Uint64(0)
+            u0_idx = (u_base + popcll_u64(rm & ((Uint64(1) << Uint64(r0)) - Uint64(1)))) if has0 else Uint32(0)
+            u1_idx = (u_base + popcll_u64(rm & ((Uint64(1) << Uint64(r1)) - Uint64(1)))) if has1 else Uint32(0)
+            if nb_i == Int32(0):
+                if cutlass.const_expr(cfg.emit_dyn_copymask):
+                    if lane == Uint32(0):
+                        if cutlass.const_expr(r <= 32):
+                            dyn_cm[e_rep] = Uint32(0)
+                        else:
+                            dyn_cm[Uint32(2) * e_rep] = Uint32(0)
+                            dyn_cm[Uint32(2) * e_rep + Uint32(1)] = Uint32(0)
+                if has0 and r0 != rank:
+                    gs0 = _ldu32(u_egid, u0_idx) & Uint32(0xffff)
+                    oq[gs0] = Uint32(0)
+                    os_[gs0] = Uint32(0)
+                if has1 and r1 != rank:
+                    gs1 = _ldu32(u_egid, u1_idx) & Uint32(0xffff)
+                    oq[gs1] = Uint32(0)
+                    os_[gs1] = Uint32(0)
+            else:
+                wi0 = Int32(_ldu32(u_blk, u0_idx)) if has0 else Int32(0)
+                wi1 = Int32(_ldu32(u_blk, u1_idx)) if has1 else Int32(0)
+                rk0 = ((Uint32(_ldi32(T0, r0)) << Uint32(6)) | r0) if wi0 > Int32(0) else Uint32(0)
+                rk1 = ((Uint32(_ldi32(T0, r1)) << Uint32(6)) | r1) if wi1 > Int32(0) else Uint32(0)
+                r_max = Uint32(cute.arch.warp_redux_sync(max(rk0, rk1), 'max')) & Uint32(63)
+                ne_tot = _ldi32(oadd, i)
+                rem_t = ne_tot - (nb_i - Int32(1)) * bm
+                qv0 = (((wi0 - Int32(1)) * bm + rem_t) if r0 == r_max else (wi0 * bm)) if wi0 > Int32(0) else Int32(0)
+                qv1 = (((wi1 - Int32(1)) * bm + rem_t) if r1 == r_max else (wi1 * bm)) if wi1 > Int32(0) else Int32(0)
+                pfx0 = qv0
+                pfx1 = qv1
+                for d in (1, 2, 4, 8, 16):
+                    u0 = Int32(cute.arch.shuffle_sync_up(pfx0, offset=d, mask=-1, mask_and_clamp=0))
+                    u1 = Int32(cute.arch.shuffle_sync_up(pfx1, offset=d, mask=-1, mask_and_clamp=0))
+                    if lane >= Uint32(d):
+                        pfx0 += u0
+                        pfx1 += u1
+                tot0 = Int32(cute.arch.shuffle_sync(pfx0, Uint32(31)))
+                s0_0 = Uint32(pfx0 - qv0)
+                s0_1 = Uint32(tot0 + pfx1 - qv1)
+                if cutlass.const_expr(cfg.emit_dyn_copymask):
+                    s1_0 = Uint32(pfx0)
+                    s1_1 = Uint32(tot0 + pfx1)
+                    cl0 = self._unpack_rank_count(table_u32, r0, e_rep) if r0 < Uint32(r) else Uint32(0)
+                    cl1 = self._unpack_rank_count(table_u32, r1, e_rep) if r1 < Uint32(r) else Uint32(0)
+                    lo_me = Uint32(cute.arch.warp_redux_sync(
+                        Int32((cl0 if r0 < rank else Uint32(0)) + (cl1 if r1 < rank else Uint32(0))), 'add'))
+                    c_me = Uint32(cute.arch.shuffle_sync(cl0 if rank < Uint32(32) else cl1, rank & Uint32(31)))
+                    hi_me = lo_me + c_me
+                    am0 = Uint32(cute.arch.vote_ballot_sync(c_me > Uint32(0) and qv0 > Int32(0) and s0_0 < hi_me and s1_0 > lo_me))
+                    if cutlass.const_expr(r <= 32):
+                        if lane == Uint32(0):
+                            dyn_cm[e_rep] = am0
+                    else:
+                        am1 = Uint32(cute.arch.vote_ballot_sync(c_me > Uint32(0) and qv1 > Int32(0) and s0_1 < hi_me and s1_1 > lo_me))
+                        if lane == Uint32(0):
+                            dyn_cm[Uint32(2) * e_rep] = am0
+                            dyn_cm[Uint32(2) * e_rep + Uint32(1)] = am1
+                if has0 and r0 != rank:
+                    gs0 = _ldu32(u_egid, u0_idx) & Uint32(0xffff)
+                    oq[gs0] = Uint32(qv0) if wi0 > Int32(0) else Uint32(0)
+                    os_[gs0] = s0_0 if wi0 > Int32(0) else Uint32(0)
+                if has1 and r1 != rank:
+                    gs1 = _ldu32(u_egid, u1_idx) & Uint32(0xffff)
+                    oq[gs1] = Uint32(qv1) if wi1 > Int32(0) else Uint32(0)
+                    os_[gs1] = s0_1 if wi1 > Int32(0) else Uint32(0)
+            i += Uint32(cfg.plan_warps)
+        sync_aligned(cfg.plan_threads, 1)

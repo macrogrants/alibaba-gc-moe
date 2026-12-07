@@ -41,12 +41,15 @@ def ceil_div(value: int, divisor: int) -> int:
 
 @lru_cache(maxsize=256)
 def get_eco_plan_smem_offsets(num_physical: int, num_ranks: int,
-                              num_logical: int) -> dict[str, int]:
-    """Lay out the ECO planner's shared fields for standalone and fused launches."""
+                              num_logical: int, *,
+                              lean_only: bool = False) -> dict[str, int]:
+    """Lay out the compact `<16 KB` (P<=512) ECO planner shared memory for Lean and CSR-Bitmask."""
     p, r, e = num_physical, num_ranks, num_logical
     r_lane = max(r, 32)
     em_len = max(r * ceil_div(p // r, 32), 32)
-    wide = max(p, 2 * (p - e))
+    max_g = max(0, p - e)
+    max_k = min(max_g, e) if max_g > 0 else 1
+    max_u = min(2 * max_g, p) if max_g > 0 else 1
     offsets: dict[str, int] = {}
     cursor = 0
 
@@ -56,34 +59,42 @@ def get_eco_plan_smem_offsets(num_physical: int, num_ranks: int,
         offsets[name] = cursor
         cursor += size
 
-    place('peers_buf', 64 * 8, 16)
     place('counts', e * 4, 16)
-    for name in ('phy', 'clen', 'cst', 'cslot'):
-        place(name, p * 4, 16)
-    place('ecnt', e * 4, 16)
-    place('eoff', e * 4, 16)
-    place('ogids', wide * 8, 16)
-    place('plist', 2048 * 4, 16)
-    for name in ('q', 'y', 'pf', 'rm'):
-        place(name, p * 4, 16)
-    for name in ('T0', 'T', 'Bk', 'dk2', 'de1', 'dr2', 'ds1b'):
+    place('phy', p * 4, 16)
+    place('plist', 256 * 4, 16)
+    for name in ('T0', 'Bk', 'de1', 'din2'):
         place(name, r_lane * 4, 4)
-    for name in ('s_ns', 's_nb', 's_warm', 's_prev'):
-        place(name, 4, 4)
-    place('cnt', p * 4, 4)
-    place('din2', r_lane * 4, 4)
-    place('dip', r * 4, 4)
+    place('csh', max(64, align(max_k, 4)) * 4, 4)
+    place('oadd', max(64, align(max_k, 4)) * 4, 4)
     place('emask', em_len * 4, 4)
-    place('ckey', p * 8, 16)
-    place('csh', p * 4, 4)
-    place('oadd', wide * 4, 4)
-    offsets['size'] = align(cursor, 16)
+    for name in ('s_nb', 's_warm', 's_prev', 'dip', 's_plan_bm'):
+        place(name, 4, 4)
+    if not lean_only:
+        ew = align(ceil_div(max_k, 2), 4)
+        eoffw = align(ceil_div(max_k + 1, 2), 4)
+        rmw = align(max_k * (1 if r <= 32 else 2), 4)
+        egidw = align(max_u, 4)
+        roffw = align(ceil_div(r + 1, 2), 4)
+        rlistw = align(max_u, 4)
+        place('csr_e', ew * 4, 16)
+        place('csr_eoff', eoffw * 4, 16)
+        place('csr_rmask', rmw * 4, 16)
+        place('csr_egid', egidw * 4, 16)
+        place('csr_roff', roffw * 4, 16)
+        place('csr_rlist', rlistw * 4, 16)
+        place('csr_ublk', egidw * 4, 16)
+        place('csr_adj64', 64 * 8, 16)
+        place('csr_hdr', 16, 16)
+        offsets['csr_total_words'] = ew + eoffw + rmw + egidw + roffw + rlistw
+    else:
+        offsets['csr_total_words'] = 0
+    offsets['size'] = align(cursor, 1024)
     offsets['em_len'] = em_len
     return offsets
 
 
 def eco_plan_has_pull_warps(dispatch_warps: int, plan_warps: int, pull_warp_bytes: int) -> bool:
-    return dispatch_warps > plan_warps and plan_warps * pull_warp_bytes >= 45056
+    return dispatch_warps > plan_warps and plan_warps * pull_warp_bytes >= 24576
 
 
 def get_fused_eco_plan_smem_limit(dispatch_warps: int, plan_warps: int, pull_warp_bytes: int,
@@ -124,7 +135,8 @@ def get_role_shared_layout(role: int, block_m: int, num_experts: int,
                            pull_bytes: int, stages: int, *,
                            store_m_l1: int, store_m_l2: int, dispatch_warps: int,
                            block_n: int, block_k: int, sf_block_m: int,
-                           pull_stages: int = 1) -> SharedStorageLayout:
+                           pull_stages: int = 1,
+                           min_pull_bytes: int = 0) -> SharedStorageLayout:
     """Lay out one role's shared data and control fields in byte order."""
     if role not in (1, 2, 3) or block_m % 16 or block_m < 16 or stages < 2:
         raise ValueError('invalid shared-storage role geometry')
@@ -143,7 +155,7 @@ def get_role_shared_layout(role: int, block_m: int, num_experts: int,
         cursor = 1
     else:
         reserve('expert_counts', num_experts * 4, 1024)
-        reserve('pull', dispatch_warps * pull_stages * pull_bytes, 1024)
+        reserve('pull', max(dispatch_warps * pull_stages * pull_bytes, min_pull_bytes), 1024)
     reserve('cd', max(2 * 2 * store_m_l1 * (block_n // 2),
                       2 * store_m_l2 * block_n * 2), 1024)
     if role == 1:
@@ -231,8 +243,7 @@ XO_FLAG_OFF = 8188
 
 ECO_COUNT_TAG_SHIFT = 30
 ECO_COUNT_MASK = (1 << ECO_COUNT_TAG_SHIFT) - 1
-# per-route records (exact combine readiness): capacity * topk routes
-ECO_MAX_ROUTES = TOKEN_ALIGNMENT * 8
+ECO_PACK3_MAX_CAPACITY = 1023
 
 
 def _eco_signal_offsets() -> dict[str, int]:
@@ -240,16 +251,14 @@ def _eco_signal_offsets() -> dict[str, int]:
     recv_parity): the plan publishes every slot's quota and its canonical start within the expert's copies.
     Single-copy dispatch/compute use native receive counters and static launch metadata. `eco_counts`
     (last): per-source logical token counts in two banks, with four-word aligned rows.
-    Each u32 packs one count and a two-bit tag `(epoch / 2) % 3 + 1`.
-    The producer rewrites every word in the active bank on each call."""
+    Each u32 packs 3x 10-bit counts (when capacity <= 1023) or 2x 15-bit counts (capacity > 1023)
+    with a two-bit tag `(epoch / 2) % 3 + 1` in bits 30..31."""
     fields = (
         ('eco_plan_ready', 1, 4),
         # Aggregate readiness for all canonical copies on this rank.
         ('eco_reps_ready', 1, 4),
         ('eco_quota', MAX_EXPERTS, 4),
         ('eco_quota_start', MAX_EXPERTS, 4),
-        # A route's row within its source's canonical expert index.
-        ('eco_route_peer', ECO_MAX_ROUTES, 4),
     )
     offset = 0
     result = {}
@@ -264,31 +273,28 @@ def _eco_signal_offsets() -> dict[str, int]:
 ECO_SIGNAL_OFFSETS = _eco_signal_offsets()
 
 
-def eco_count_row_words(num_experts: int) -> int:
-    return align(num_experts, 4)
+def eco_count_pack3(capacity: int = 0) -> bool:
+    return capacity <= ECO_PACK3_MAX_CAPACITY
 
 
-def eco_recv_counts_offset(num_ranks: int, num_experts: int) -> int:
+def eco_count_row_words(num_experts: int, capacity: int = 0) -> int:
+    return ceil_div(num_experts, 12) * 4 if eco_count_pack3(capacity) else ceil_div(num_experts, 8) * 4
+
+
+def eco_recv_counts_offset(num_ranks: int, num_physical: int, capacity: int = 0) -> int:
     """Byte offset of the replica receive-count rows after the reserved count table."""
-    return align(ECO_SIGNAL_OFFSETS['eco_counts'] + 2 * num_ranks * eco_count_row_words(num_experts) * 4, 128)
+    return align(ECO_SIGNAL_OFFSETS['eco_counts'] + 2 * num_ranks * eco_count_row_words(num_physical, capacity) * 4, 128)
 
 
-def eco_stream_offset(num_ranks: int, num_experts: int) -> int:
-    """Scan-produced compact routing stream, appended after the replica receive rows.
-    Layout per generation: [source][route] uint16 logical expert ids. Keeping it in the
-    quiet ECO tail lets the plan role reduce counts locally instead of re-reading peer topk."""
-    return align(eco_recv_counts_offset(num_ranks, num_experts) + 2 * num_experts * 8, 128)
+def eco_dyn_copymask_offset(num_ranks: int, num_physical: int, capacity: int = 0) -> int:
+    """Byte offset of per-call dynamic rank-slice replica copy masks (2 generations)."""
+    return align(eco_recv_counts_offset(num_ranks, num_physical, capacity) + 2 * num_physical * 4, 128)
 
 
-def eco_stream_tag_offset(num_ranks: int, num_experts: int, max_routes: int) -> int:
-    """Per-(generation, source) release tags for the compact routing stream."""
-    return align(eco_stream_offset(num_ranks, num_experts) +
-                 2 * num_ranks * max_routes * 2, 128)
-
-
-def eco_region_bytes(num_ranks: int, num_experts: int, max_routes: int) -> int:
-    return align(eco_stream_tag_offset(num_ranks, num_experts, max_routes) +
-                 2 * num_ranks * 4, 128)
+def eco_region_bytes(num_ranks: int, num_physical: int, capacity: int = 0) -> int:
+    cm_elem_bytes = 8 if num_ranks > 32 else 4
+    return align(eco_dyn_copymask_offset(num_ranks, num_physical, capacity) +
+                 2 * num_physical * cm_elem_bytes, 128)
 
 
 @dataclass(frozen=True)
@@ -365,6 +371,10 @@ class GCBufferLayout:
                 'token_src_metadata': metadata, 'end': end}
 
     @property
+    def peer_route_row_bytes(self) -> int:
+        return align(16 + ceil_div(self.capacity * self.topk, 2) * 4, 128)
+
+    @property
     def views(self) -> dict[str, BufferView]:
         c, h, i, s = self.capacity, self.hidden, self.intermediate, self.num_shared_experts
         r, sr = self.ring_tokens, self.sf_ring_tokens
@@ -397,6 +407,10 @@ class GCBufferLayout:
         add('l2_acts_sf', sr * i // 32, (sr, i // 128), 'int32', (1, sr))
         add('combine_tokens', (self.topk + bool(s)) * c * h * 2,
             (self.topk + bool(s), c, h), 'bfloat16')
+        offset = align(offset, 128)
+        pr_row = self.peer_route_row_bytes
+        add('peer_routes_in', 2 * self.num_ranks * pr_row,
+            (2, self.num_ranks, pr_row // 2), 'uint16')
         if self.pull_meta:
             # Sized by capacity so the persistent buffer's view offsets match a
             # call layout's (the live prefix is num_tokens rows).
@@ -421,5 +435,5 @@ class GCBufferLayout:
     @property
     def nbytes(self) -> int:
         if self.eco:
-            return self.eco_base + eco_region_bytes(self.num_ranks, self.num_experts, self.capacity * self.topk)
+            return self.eco_base + eco_region_bytes(self.num_ranks, self.num_experts, self.capacity)
         return self._views_end

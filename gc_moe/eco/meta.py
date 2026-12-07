@@ -38,8 +38,6 @@ def _placement_tables(phy: np.ndarray, num_ranks: int, num_logical: int) -> tupl
     slots_per_rank = num_physical // num_ranks
     single = (counts[phy] == 1).reshape(num_ranks, slots_per_rank)
     fixed = single.sum(axis=1, dtype=np.int32)
-    if not np.array_equal(single, np.arange(slots_per_rank) < fixed[:, None]):
-        raise ValueError('ECO placement requires the single-copy slots to be a prefix of every rank')
 
     copies = np.full((num_logical, ECO_META_MAX_COPIES), 0xffff, dtype=np.uint16)
     for expert in range(num_logical):
@@ -137,35 +135,36 @@ def build_eplb_metas(phy2log_layers: np.ndarray, num_logical: int,
 
 
 def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
-                        ranks_per_node: int = 4) -> np.ndarray:
-    """Deterministic two-phase LPT + Gale-Ryser + intra-node affinity (`ro`) placement from 1D loads `weights[E]`.
+                        ranks_per_node: int = 4, *, lean_cap: bool = True) -> np.ndarray:
+    """Deterministic two-phase LPT + co-placement-aware Gale-Ryser + intra-node affinity (`ro`) placement.
 
-    Enforces the closed-form register-fast-path (`ECO_LEAN`) bound:
-      `K_max = min(32, 4 * R - (P - E))` when `P - E < 4 * R` else `32`,
-    targeting at most four replica slots per rank when the copy counts can satisfy that bound.
-    The final placement groups replica-sharing ranks into domains of size `ranks_per_node`
-    and orders each rank's single-copy slots before its replicas.
+    When `lean_cap=True` (default), enforces the closed-form register-fast-path (`ECO_LEAN`) bound
+    (`<= 32` replicated experts and `<= 4` replica slots/rank whenever `P - E < 4 * R`); when `lean_cap=False`
+    or `P - E >= 4 * R`, any resulting replica geometry runs at Lean speed via the Universal CSR-Bitmask path.
     """
     w = np.asarray(weights, dtype=np.float64).ravel()
     E = int(w.size)
     R = int(num_ranks)
     P = int(num_physical)
-    if not 1 <= R <= 64 or E == 0 or P < E or P % R or P > E * min(R, 32):
+    if not 1 <= R <= 64 or E == 0 or P < E or P % R or P > E * min(R, ECO_META_MAX_COPIES):
         raise ValueError(f"invalid placement geometry: E={E}, P={P}, R={R}")
     if not np.all(np.isfinite(w)) or np.any(w < 0):
         raise ValueError('expert loads must be finite and nonnegative')
     S = P // R
     extra = P - E
-    # Closed-form `ECO_LEAN` invariant: total replica slots `(P - E) + K_rep <= 4 * R` and `K_rep <= 32`.
-    k_max = min(32, 4 * R - extra) if extra < 4 * R else 32
+    if extra == 0:
+        return np.arange(E, dtype=np.int64)
+    # Closed-form `ECO_LEAN` invariant when `lean_cap=True` and `P - E < 4 * R`; unconstrained otherwise.
+    k_max = (min(32, 4 * R - extra) if extra < 4 * R else extra) if lean_cap else extra
 
     # Step 1: Cardinality-bounded greedy waterfill replication (`max w[e] / copies[e]`).
     copies = np.ones(E, dtype=np.int64)
     n_rep = 0
+    max_cp = min(R, ECO_META_MAX_COPIES)
     for _ in range(extra):
-        elig = (copies < min(R, 32)) & ((copies > 1) | (n_rep < k_max))
+        elig = (copies < max_cp) & ((copies > 1) | (n_rep < k_max))
         if not np.any(elig):
-            elig = copies < min(R, 32)
+            elig = copies < max_cp
         e = int(np.argmax(np.where(elig, w / copies, -1.0)))
         n_rep += int(copies[e] == 1)
         copies[e] += 1
@@ -186,12 +185,27 @@ def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
             fix_r[r].append(int(e))
             rank_load[r] += w[e]
 
+    # Co-placement overlap-aware Gale-Ryser assignment: preserves residual-capacity feasibility (`len - rep_cap`
+    # primary key) while minimizing pairwise rank co-occurrence among hot replicated experts (expander dispersion).
+    co = np.zeros((R, R), dtype=np.int64)
     for e in sorted(np.nonzero(copies > 1)[0].tolist(), key=lambda e: (-int(copies[e]), -w[e])):
         ke = int(copies[e])
-        chosen = sorted(
-            (r for r in range(R) if len(rep_r[r]) < rep_cap[r]),
-            key=lambda r: (len(rep_r[r]) - int(rep_cap[r]), rank_load[r]),
-        )[:ke]
+        chosen: list[int] = []
+        for _ in range(ke):
+            r = min(
+                (r for r in range(R) if len(rep_r[r]) < rep_cap[r] and r not in chosen),
+                key=lambda r: (
+                    len(rep_r[r]) - int(rep_cap[r]),
+                    sum(int(co[r, u]) for u in chosen),
+                    len(fix_r[r]),
+                    rank_load[r],
+                ),
+            )
+            chosen.append(r)
+        for i_a in range(len(chosen)):
+            for i_b in range(i_a + 1, len(chosen)):
+                co[chosen[i_a], chosen[i_b]] += 1
+                co[chosen[i_b], chosen[i_a]] += 1
         for r in chosen:
             rep_r[r].append(int(e))
             rank_load[r] += w[e] / ke
@@ -227,77 +241,192 @@ def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
     return np.concatenate([np.array(fix_r[r] + rep_r[r], dtype=np.int64) for r in order])
 
 
-def eco_section(phy, num_ranks: int, num_logical: int) -> np.ndarray:
-    """Static ECO planner tables (`int32` words appended to `EcoMeta`), including optional `ECO_LEAN` block
-    (128 words for `R <= 32`, 224 words for `32 < R <= 64`)."""
-    phy = np.asarray(phy, np.int64)
-    P, R, E = len(phy), num_ranks, num_logical
+def build_eco_tables(phy, num_ranks: int, num_logical: int) -> dict:
+    """Analyze arbitrary `phy2log[P]` (`P >= E`, arbitrary slot order, passive same-rank copies, arbitrary `K_rep`)
+    and return exact slot classifications, optional register-`ECO_LEAN` words, and Universal CSR-Bitmask words."""
+    phy = np.asarray(phy, dtype=np.int64).ravel()
+    P, R, E = int(phy.size), int(num_ranks), int(num_logical)
+    if R <= 0 or P < E or P % R != 0:
+        raise ValueError(f"invalid ECO placement geometry: E={E}, P={P}, R={R}")
     S = P // R
-    ecnt = np.zeros(E, np.int64)
-    act = {}
+    em_w = (S + 31) // 32
+    act: list[list[int]] = [[] for _ in range(E)]
+    is_fixed = np.zeros(P, dtype=bool)
+    is_active_rep = np.zeros(P, dtype=bool)
+    n_passive = 0
+
     for e in range(E):
-        seen, a = set(), []
-        for s in np.nonzero(phy == e)[0]:
-            if s // S not in seen:
-                seen.add(s // S)
-                a.append(int(s))
+        slots = np.nonzero(phy == e)[0]
+        if slots.size == 0:
+            raise ValueError(f"logical expert {e} has 0 physical copies in phy2log")
+        seen_ranks: set[int] = set()
+        a: list[int] = []
+        for s_raw in slots.tolist():
+            s = int(s_raw)
+            r = s // S
+            if r not in seen_ranks:
+                seen_ranks.add(r)
+                a.append(s)
+            else:
+                n_passive += 1
         act[e] = a
-        ecnt[e] = len(a)
-    eoff = np.concatenate([[0], np.cumsum(ecnt)])[:-1]
-    cslot = np.zeros(P, np.int64)
-    clen = np.zeros(P, np.int64)
-    cst = np.zeros(P, np.int64)
-    for e in range(E):
-        for j, s in enumerate(act[e]):
-            cslot[eoff[e] + j] = s
-        for s in np.nonzero(phy == e)[0]:
-            cst[s] = eoff[e]
-            clen[s] = ecnt[e] if s in act[e] else 0
-    small = [e for e in range(E) if 2 <= ecnt[e] <= 4]
-    big = [e for e in range(E) if ecnt[e] > 4]
-    # Keep the legacy pair section when it fits. The CuTe general planner
-    # loads the canonical tables above, so it also supports an empty pair section.
-    plist, roff = [], np.zeros(R + 1, np.int64)
-    if int((ecnt * (ecnt - 1)).sum()) <= min((P - E) * min(R, 32), 2048):
-        for r in range(R):
-            roff[r] = len(plist)
-            for s in range(r * S, (r + 1) * S):
-                if clen[s] >= 2:
-                    plist.extend((s << 16) | s2 for s2 in act[phy[s]] if s2 != s)
-        roff[-1] = len(plist)
-    rep_es = sorted([e for e in range(E) if ecnt[e] >= 2], key=lambda e: (int(ecnt[e]), int(act[e][0])))
-    is_lean = (R <= 64 and S >= 4 and 0 < len(rep_es) <= 32 and int(np.all(clen > 0)) and
-               all((s % S) >= S - 4 for e in rep_es for s in act[e]))
-    G = P - E
-    pad = lambda a, n: np.concatenate([np.asarray(a, np.int64), np.zeros(n - len(a), np.int64)])
-    words = np.concatenate([
-        [len(small), len(big), len(plist), 0],
-        pad(small, G), pad(big, G), (cst << 8) | clen, (eoff << 8) | ecnt, cslot,
-        pad(roff, (R + 1 + 3) // 4 * 4), np.asarray(plist, np.int64),
-    ])
+        if len(a) == 1:
+            is_fixed[a[0]] = True
+        else:
+            for s in a:
+                is_active_rep[s] = True
+
+    ecnt = np.array([len(act[e]) for e in range(E)], dtype=np.int64)
+    n_fix = [int(is_fixed[r * S:(r + 1) * S].sum()) for r in range(R)]
+    fixed_mask = np.zeros((R, em_w), dtype=np.uint32)
+    rank_n_rep = np.zeros(R, dtype=np.uint32)
+    rank_rep_pack = np.zeros((R, S), dtype=np.uint32)
+    for r in range(R):
+        rep_cnt = 0
+        for loc in range(S):
+            gs = r * S + loc
+            if is_fixed[gs]:
+                fixed_mask[r, loc >> 5] |= np.uint32(1 << (loc & 31))
+            elif is_active_rep[gs]:
+                rank_rep_pack[r, rep_cnt] = np.uint32((loc << 16) | int(phy[gs]))
+                rep_cnt += 1
+        rank_n_rep[r] = np.uint32(rep_cnt)
+
+    rep_es_raw = sorted([e for e in range(E) if ecnt[e] >= 2], key=lambda e: (int(ecnt[e]), int(act[e][0])))
+    is_lean = (
+        R <= 64 and S >= 4 and 0 < len(rep_es_raw) <= 32 and n_passive == 0 and
+        all(all(bool(is_fixed[r * S + loc]) for loc in range(n_fix[r])) and (S - n_fix[r]) <= 4
+            for r in range(R)) and
+        all((s % S) >= S - 4 for e in rep_es_raw for s in act[e])
+    )
+
+    rmask_py = {e: sum(1 << (s // S) for s in act[e]) for e in rep_es_raw}
+    if len(rep_es_raw) <= 256:
+        wave_w = 6 if (is_lean and R <= 32) else 8
+        rem_es = list(rep_es_raw)
+        rep_es: list[int] = []
+        while rem_es:
+            used_m = 0
+            for _ in range(min(wave_w, len(rem_es))):
+                min_c = min(int(ecnt[e]) for e in rem_es)
+                cands = [e for e in rem_es if int(ecnt[e]) <= min_c + 1]
+                best_e = min(cands, key=lambda e: (
+                    (rmask_py[e] & used_m).bit_count(),
+                    int(ecnt[e]),
+                    int(act[e][0]),
+                ))
+                rem_es.remove(best_e)
+                rep_es.append(best_e)
+                used_m |= rmask_py[best_e]
+    else:
+        rep_es = rep_es_raw
+
+    K_rep = len(rep_es)
+    lean_words_len = 128 if R <= 32 else 224
+    lean_words = np.zeros(lean_words_len, dtype=np.uint32)
     if is_lean:
-        K_rep = len(rep_es)
         r_slots = 32 if R <= 32 else 64
-        lean_e = np.zeros(32, np.int64)
-        lean_tail = np.full((r_slots, 4), 0xFF, np.int64)
-        lean_rdeg = np.zeros(r_slots, np.int64)
-        lean_rmask = np.zeros(32 if R <= 32 else 64, np.int64)
+        lean_e = np.zeros(32, dtype=np.uint32)
+        lean_tail = np.full((r_slots, 4), 0xFF, dtype=np.uint32)
+        lean_rdeg = np.zeros(r_slots, dtype=np.uint32)
+        lean_rmask = np.zeros(32 if R <= 32 else 64, dtype=np.uint32)
         for i, e in enumerate(rep_es):
-            lean_e[i] = e
-            rm = 0
+            lean_e[i] = np.uint32(e)
+            rm = rmask_py[e]
             for s in act[e]:
                 r, loc = s // S, s % S
-                rm |= (1 << r)
-                lean_tail[r, loc - (S - 4)] = i
+                lean_tail[r, loc - (S - 4)] = np.uint32(i)
                 lean_rdeg[r] += 1
             if R <= 32:
-                lean_rmask[i] = rm
+                lean_rmask[i] = np.uint32(rm & 0xFFFFFFFF)
             else:
-                lean_rmask[2 * i] = rm & 0xFFFFFFFF
-                lean_rmask[2 * i + 1] = (rm >> 32) & 0xFFFFFFFF
-        lean_tail_pk = (lean_tail[:, 0] | (lean_tail[:, 1] << 8) | (lean_tail[:, 2] << 16) | (lean_tail[:, 3] << 24))
-        pad_len = (-len(words)) % 4
-        lean_off = len(words) + pad_len
-        words[3] = lean_off | (K_rep << 16)
-        words = np.concatenate([words, np.zeros(pad_len, np.int64), lean_e, lean_rmask, lean_tail_pk, lean_rdeg])
-    return (words & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
+                lean_rmask[2 * i] = np.uint32(rm & 0xFFFFFFFF)
+                lean_rmask[2 * i + 1] = np.uint32((rm >> 32) & 0xFFFFFFFF)
+        lean_tail_pk = (lean_tail[:, 0] | (lean_tail[:, 1] << 8) |
+                        (lean_tail[:, 2] << 16) | (lean_tail[:, 3] << 24)).astype(np.uint32)
+        lean_words = np.concatenate([lean_e, lean_rmask, lean_tail_pk, lean_rdeg])
+
+    max_g = P - E if P > E else 0
+    max_k = min(max_g, E) if max_g > 0 else 1
+    max_u = min(2 * max_g, P) if max_g > 0 else 1
+    ew = (((max_k + 1) // 2) + 3) & ~3
+    eoffw = (((max_k + 2) // 2) + 3) & ~3
+    rmw = ((max_k * (1 if R <= 32 else 2)) + 3) & ~3
+    egidw = (max_u + 3) & ~3
+    roffw = (((R + 2) // 2) + 3) & ~3
+    rlistw = (max_u + 3) & ~3
+
+    u_e = np.zeros(2 * ew, dtype=np.uint16)
+    u_eoff = np.zeros(2 * eoffw, dtype=np.uint16)
+    u_rmask = np.zeros(rmw, dtype=np.uint32)
+    u_egid32 = np.zeros(egidw, dtype=np.uint32)
+    u_roff = np.zeros(2 * roffw, dtype=np.uint16)
+    u_rlist = np.zeros(rlistw, dtype=np.uint32)
+
+    rank_buckets: list[list[tuple[int, int, int]]] = [[] for _ in range(R)]
+    u_cur = 0
+    for i, e in enumerate(rep_es):
+        u_e[i] = np.uint16(e)
+        u_eoff[i] = np.uint16(u_cur)
+        rm = rmask_py[e]
+        if R <= 32:
+            u_rmask[i] = np.uint32(rm & 0xFFFFFFFF)
+        else:
+            u_rmask[2 * i] = np.uint32(rm & 0xFFFFFFFF)
+            u_rmask[2 * i + 1] = np.uint32((rm >> 32) & 0xFFFFFFFF)
+        for s in act[e]:
+            r = s // S
+            u_egid32[u_cur] = np.uint32((i << 16) | s)
+            rank_buckets[r].append((s, u_cur, i))
+            u_cur += 1
+    u_eoff[K_rep] = np.uint16(u_cur)
+    U_rep = u_cur
+
+    r_cur = 0
+    for r in range(R):
+        u_roff[r] = np.uint16(r_cur)
+        for _s, u_idx, i_idx in sorted(rank_buckets[r]):
+            u_rlist[r_cur] = np.uint32((u_idx << 16) | i_idx)
+            r_cur += 1
+    u_roff[R] = np.uint16(r_cur)
+    assert r_cur == U_rep, (r_cur, U_rep)
+
+    csr_words = np.concatenate([
+        u_e.view(np.uint32),
+        u_eoff.view(np.uint32),
+        u_rmask,
+        u_egid32,
+        u_roff.view(np.uint32),
+        u_rlist,
+    ])
+    return dict(
+        act=act,
+        is_fixed=is_fixed,
+        is_active_rep=is_active_rep,
+        n_fix=tuple(n_fix),
+        fixed_mask=fixed_mask,
+        rank_n_rep=rank_n_rep,
+        rank_rep_pack=rank_rep_pack,
+        is_lean=is_lean,
+        K_rep=K_rep,
+        U_rep=U_rep,
+        lean_words=lean_words.view(np.int32),
+        csr_words=csr_words.view(np.int32),
+    )
+
+
+def eco_section(phy, num_ranks: int, num_logical: int) -> np.ndarray:
+    """Compact static ECO planner section (`int32` words appended to `EcoMeta`), supporting arbitrary
+    replica counts, per-rank slot distributions, passive copies, and intra-rank slot orderings."""
+    t = build_eco_tables(phy, num_ranks, num_logical)
+    K_rep, U_rep = int(t['K_rep']), int(t['U_rep'])
+    lean_words = t['lean_words'].view(np.uint32)
+    csr_words = t['csr_words'].view(np.uint32)
+    hdr = np.array([
+        np.uint32(K_rep),
+        np.uint32(U_rep),
+        np.uint32(len(csr_words)),
+        np.uint32((4 | (K_rep << 16)) if t['is_lean'] else 0),
+    ], dtype=np.uint32)
+    words = np.concatenate([hdr, lean_words, csr_words])
+    return words.view(np.int32)

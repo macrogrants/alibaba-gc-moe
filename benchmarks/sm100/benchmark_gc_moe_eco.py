@@ -365,7 +365,8 @@ def _build_slot_expert_weights(logical_ids, hidden: int, inter: int, device: tor
     return xfm(cast(2 * inter, hidden, 0), cast(hidden, inter, 1), activation="swiglu")
 
 
-def _build_shared_weights(n_shared: int, gran_k: int, hidden: int, inter: int, device: torch.device, mega: bool = False):
+def _build_shared_weights(n_shared: int, gran_k: int, hidden: int, inter: int, device: torch.device,
+                          mega: bool = False, eco: bool = False):
     """Fused Shared-Expert FP8 weights (`gran_k` in `{32, 128}`)."""
     from deep_gemm.utils import per_block_cast_to_fp8
     si = inter * n_shared
@@ -389,7 +390,8 @@ def _build_shared_weights(n_shared: int, gran_k: int, hidden: int, inter: int, d
             q, sf = per_block_cast_to_fp8(w, use_ue8m0=True, gran_k=32)
             sf = sf.repeat_interleave(32, dim=0)[:n]
             out.append((q, deep_gemm.transform_sf_into_required_layout(sf, n, k, (1, 32), num_groups=None)))
-    xfm = deep_gemm.transform_weights_for_mega_moe if mega else gc_moe.transform_weights_for_gc_moe
+    xfm = (deep_gemm.transform_weights_for_mega_moe if mega else
+           gc_moe.transform_weights_for_gc_moe_eco if eco else gc_moe.transform_weights_for_gc_moe)
     return xfm(*out, activation="swiglu")
 
 
@@ -423,13 +425,12 @@ def _load_eco_metas(path: str, num_logical: int, num_physical: int, num_ranks: i
 @contextmanager
 def _align_first_launch():
     import gc_moe.jit_kernels.impls.sm100_fp8_fp4_gc_moe_eco as jit_impl
-    aligned = set()
 
     def launch(config, y, l1, l2, sym_buffer, s1, s2, stats, **kw):
         context = jit_impl.get_context(num_ranks=sym_buffer.group.size())
         binaries, arguments = jit_impl.prepare_role_binaries(config, y, l1, l2, sym_buffer, s1, s2, stats, context, **kw)
-        if id(binaries[0]) not in aligned and not torch.cuda.is_current_stream_capturing():
-            aligned.add(id(binaries[0]))
+        if not getattr(sym_buffer._launch_cache, "_aligned_once", False) and not torch.cuda.is_current_stream_capturing():
+            sym_buffer._launch_cache._aligned_once = True
             torch.cuda.synchronize()
             dist.barrier()
         context.launch(binaries, arguments, cache=sym_buffer._launch_cache)
@@ -491,7 +492,7 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
     has_gc = any(not k.startswith("mega_") for _, k, _, _, _, _ in modes)
     has_mega = any(k.startswith("mega_") for _, k, _, _, _, _ in modes)
     sh_recipe = (1, 128, 128) if args.shared_weight_gran_k == 128 else (1, 1, 32)
-    shared = _build_shared_weights(NS, args.shared_weight_gran_k, HIDDEN, INTER, device, mega=False) if (NS and has_gc) else None
+    shared = _build_shared_weights(NS, args.shared_weight_gran_k, HIDDEN, INTER, device, mega=False, eco=True) if (NS and has_gc) else None
     shared_kw = dict(shared_l1_weights=shared[0], shared_l2_weights=shared[1], shared_recipe=sh_recipe) if shared else {}
     mega_shared = _build_shared_weights(NS, args.shared_weight_gran_k, HIDDEN, INTER, device, mega=True) if (NS and has_mega) else None
     mega_shared_kw = dict(shared_l1_weights=mega_shared[0], shared_l2_weights=mega_shared[1], shared_recipe=sh_recipe) if mega_shared else {}
@@ -513,8 +514,9 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
     _flush_l2(device)
     flush = _L2_FLUSH_BUF
 
-    orig_sr = os.environ.get("GC_MOE_SELF_ROUTE", "0")
-    compute_sms = get_context(num_ranks=R).compute_sms if has_gc else 0
+    orig_sr = os.environ.get("GC_MOE_SELF_ROUTE")
+    from gc_moe.runtime.gc_moe_eco import get_context as get_eco_context
+    compute_sms = get_eco_context(num_ranks=R).compute_sms if has_gc else 0
     compute_clusters = max(1, compute_sms // 2) if compute_sms else 1
     max_sh_clusters = max((2 * INTER * max(1, NS)) // 256, HIDDEN // 256) if NS else 0
 
@@ -526,9 +528,20 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
               f"cold_l2={args.cold_l2}, calls={len(call_ids)} ===", flush=True)
 
     for name, kind, P, path, p2l_override, tags in modes:
+        if orig_sr is None:
+            os.environ.pop("GC_MOE_SELF_ROUTE", None)
+        else:
+            os.environ["GC_MOE_SELF_ROUTE"] = orig_sr
         # ECO is single-switch self-route by default; non-ECO modes honor @sr0 / @sr1 tags.
         if kind != "eco":
-            os.environ["GC_MOE_SELF_ROUTE"] = "0" if "sr0" in tags else ("1" if "sr1" in tags else orig_sr)
+            os.environ["GC_MOE_SELF_ROUTE"] = "0" if "sr0" in tags else ("1" if "sr1" in tags else (orig_sr or "0"))
+        skew_us = 0.0
+        empty_quarter = "tr0" in tags
+        dp_imb = "dpimb" in tags
+        for tg in tags:
+            if tg.startswith("skew="):
+                skew_us = float(tg.split("=", 1)[1])
+        eff_sw = False if "nosw" in tags else args.shared_single_wave
 
         L = P // R
         is_mega = kind.startswith("mega_")
@@ -555,47 +568,66 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
         elif kind not in ("plain", "mega_plain"):
             raise ValueError(f"unknown mode kind: {kind}")
 
-        ids = np.arange(rank * L, (rank + 1) * L) if phy2log is None else phy2log[0][rank * L:(rank + 1) * L]
-        eco_chain = kind in ("eco", "eplb_e2e")
-        weights = _build_slot_expert_weights(ids, HIDDEN, INTER, device, mega=is_mega, eco=eco_chain)
+        cur_ids = np.arange(rank * L, (rank + 1) * L) if phy2log is None else phy2log[0][rank * L:(rank + 1) * L]
+        eco_chain = not is_mega
+        weights = _build_slot_expert_weights(cur_ids, HIDDEN, INTER, device, mega=is_mega, eco=eco_chain)
         if is_mega:
             buf = deep_gemm.get_symm_buffer_for_mega_moe(
                 dist.group.WORLD, P, T, TOPK, HIDDEN, INTER,
                 num_shared_experts=NS, mma_type="fp8xfp4", activation="swiglu")
             bm = deep_gemm.get_block_m_for_mega_moe(R, P, buf.num_max_tokens_per_rank, T, TOPK, "fp8xfp4")
             sbm = bm
+            ring_buf_bytes = int(getattr(buf, "buffer", torch.empty(0)).nbytes)
+            sym_buf_bytes = ring_buf_bytes
         else:
-            # Online ECO and fused EPLB use the ECO workspace.
-            buf = (gc_moe.get_symm_buffer_for_gc_moe_eco if eco_chain
-                   else gc_moe.get_symm_buffer_for_gc_moe)(
+            buf = gc_moe.get_symm_buffer_for_gc_moe_eco(
                 dist.group.WORLD, P, T, TOPK, HIDDEN, INTER, num_shared_experts=NS)
-            if eco_chain:
-                block_query = (R, P, buf.num_max_tokens_per_rank, T, TOPK)
-                bm = gc_moe.get_block_m_for_gc_moe_eco(*block_query, block_m=args.block_m)
-                sbm = gc_moe.get_block_m_for_gc_moe_eco(
-                    *block_query,
-                    shared=True, hidden=HIDDEN, intermediate=INTER, num_shared_experts=NS,
-                    block_m=bm, shared_block_m=args.shared_block_m,
-                    shared_single_wave=args.shared_single_wave, compute_sms=compute_sms)
-            else:
-                bm = gc_moe.get_block_m_for_gc_moe(R, P, buf.num_max_tokens_per_rank, T, TOPK)
-                sbm = bm
-        shared_sf = _stage_shared_input_sf(x_sf, buf.shared_l1_acts_sf, sbm) if NS else None
-        y = torch.empty((T, HIDDEN), device=device, dtype=torch.bfloat16)
+            block_query = (R, P, buf.num_max_tokens_per_rank, T, TOPK)
+            bm = gc_moe.get_block_m_for_gc_moe_eco(
+                *block_query, block_m=args.block_m,
+                logical_experts=E if kind == "eco" else 0)
+            sbm = gc_moe.get_block_m_for_gc_moe_eco(
+                *block_query,
+                shared=True, hidden=HIDDEN, intermediate=INTER, num_shared_experts=NS,
+                block_m=bm, shared_block_m=args.shared_block_m,
+                shared_single_wave=eff_sw, compute_sms=compute_sms)
+            sym_buf_bytes = int(buf.buffer.nbytes)
+            ring_buf_bytes = int(sum(buf.layout.views[vn].nbytes for vn in ("l1_acts", "l1_acts_sf", "l2_acts", "l2_acts_sf")))
+        def _rank_t_local(r_s: int) -> int:
+            if empty_quarter and (r_s % 4 == 0):
+                return 0
+            if dp_imb:
+                return (max(1, T // 2), max(1, (3 * T) // 4), max(1, (7 * T) // 8), T)[r_s % 4]
+            return T
+
+        T_local = _rank_t_local(rank)
+        shared_sf = _stage_shared_input_sf(x_sf[:T_local], buf.shared_l1_acts_sf, sbm) if (NS and T_local > 0) else None
+        y = torch.empty((T_local, HIDDEN), device=device, dtype=torch.bfloat16)
         sh_m_blocks = ((T + sbm - 1) // sbm) if NS else 0
         sh_waves = ((sh_m_blocks * max_sh_clusters + compute_clusters - 1) // compute_clusters) if NS else 0
 
         per_call, load_metrics = [], []
         for i in call_ids:
             layer = 0 if phy2log is None else (i % len(phy2log))
-            buf.x[:T].copy_(x_fp8)
-            buf.x_sf[:T].copy_(x_sf)
-            _rt = np.asarray(routing[i, rank])
-            raw_rt_dev = torch.from_numpy(_rt.astype(np.int64)).to(device)
-            buf.topk_idx[:T].copy_(raw_rt_dev)
-            buf.topk_weights[:T].copy_(topk_w)
-            if shared_sf is not None:
-                buf.shared_l1_acts_sf.copy_(shared_sf)
+            if args.check and phy2log is not None:
+                want_ids = phy2log[layer][rank * L:(rank + 1) * L]
+                if not np.array_equal(want_ids, cur_ids):
+                    if not is_mega:
+                        buf.release_cached_launches()
+                    del weights
+                    cur_ids = want_ids
+                    weights = _build_slot_expert_weights(cur_ids, HIDDEN, INTER, device, mega=is_mega, eco=eco_chain)
+            if T_local > 0:
+                buf.x[:T_local].copy_(x_fp8[:T_local])
+                buf.x_sf[:T_local].copy_(x_sf[:T_local])
+                _rt = np.asarray(routing[i, rank, :T_local])
+                raw_rt_dev = torch.from_numpy(_rt.astype(np.int64)).to(device)
+                buf.topk_idx[:T_local].copy_(raw_rt_dev)
+                buf.topk_weights[:T_local].copy_(topk_w[:T_local])
+                if shared_sf is not None:
+                    buf.shared_l1_acts_sf.copy_(shared_sf)
+            else:
+                raw_rt_dev = torch.empty((0, TOPK), dtype=torch.int64, device=device)
             torch.cuda.synchronize()
             dist.barrier()
 
@@ -606,25 +638,21 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
             )
 
             def call():
+                if skew_us > 0.0 and rank < (R // 2):
+                    torch.cuda._sleep(int(round(skew_us * 1980.0)))
                 if is_mega:
                     if kind == "mega_eplb_e2e":
-                        mega_mapper.launch(raw_rt_dev, buf.topk_idx[:T], rank, layer)
+                        mega_mapper.launch(raw_rt_dev, buf.topk_idx[:T_local], rank, layer)
                     deep_gemm.fp8_fp4_mega_moe(
                         y, *weights, buf, recipe=(1, 1, 32), activation=args.activation,
                         activation_clamp=args.activation_clamp, activation_alpha=args.activation_alpha,
                         fast_math=bool(args.fast_math), **mega_shared_kw)
                 else:
-                    if kind in ("eco", "eplb_e2e"):
-                        gc_moe.fp8_fp4_gc_moe_eco(
-                            y, *weights, buf, recipe=(1, 1, 32), activation=args.activation,
-                            activation_clamp=args.activation_clamp, activation_alpha=args.activation_alpha,
-                            fast_math=bool(args.fast_math), block_m=bm, shared_block_m=sbm,
-                            **shared_kw, **extra)
-                    else:
-                        gc_moe.fp8_fp4_gc_moe(
-                            y, *weights, buf, recipe=(1, 1, 32), activation=args.activation,
-                            activation_clamp=args.activation_clamp, activation_alpha=args.activation_alpha,
-                            fast_math=bool(args.fast_math), **shared_kw)
+                    gc_moe.fp8_fp4_gc_moe_eco(
+                        y, *weights, buf, recipe=(1, 1, 32), activation=args.activation,
+                        activation_clamp=args.activation_clamp, activation_alpha=args.activation_alpha,
+                        fast_math=bool(args.fast_math), block_m=bm, shared_block_m=sbm,
+                        **shared_kw, **extra)
 
             if args.check or kind == "eco":
                 call()
@@ -642,7 +670,12 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
                 q_rep = sig_i32[q_off:q_off + P].cpu().numpy().astype(np.int64)
                 if rank == 0:
                     p2l_row = phy2log[layer]
-                    cnt_e = np.bincount(np.asarray(off[i]).ravel(), minlength=E)[:E]
+                    if empty_quarter or dp_imb:
+                        valid_rows = [np.asarray(off[i, r_s, :_rank_t_local(r_s)]).ravel()
+                                      for r_s in range(R) if _rank_t_local(r_s) > 0]
+                        cnt_e = np.bincount(np.concatenate(valid_rows) if valid_rows else np.empty(0, dtype=np.int64), minlength=E)[:E]
+                    else:
+                        cnt_e = np.bincount(np.asarray(off[i]).ravel(), minlength=E)[:E]
                     ecnt = np.bincount(p2l_row, minlength=E)
                     q_full = np.array([cnt_e[int(p2l_row[s])] if ecnt[int(p2l_row[s])] == 1 else q_rep[s] for s in range(P)], dtype=np.int64)
                     load_metrics.append(_compute_slot_metrics(q_full, R, P, bm))
@@ -652,13 +685,21 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
                     copies_e = [np.nonzero(p2l_row == e)[0] for e in range(E)]
                     q_full = np.zeros(P, dtype=np.int64)
                     for r_src in range(R):
-                        flat_e = np.asarray(off[i, r_src]).ravel()
+                        tl_src = _rank_t_local(r_src)
+                        if tl_src <= 0:
+                            continue
+                        flat_e = np.asarray(off[i, r_src, :tl_src]).ravel()
                         for idx_f, e_val in enumerate(flat_e):
                             if 0 <= e_val < E:
                                 cs = copies_e[int(e_val)]
                                 q_full[int(cs[(idx_f + r_src) % len(cs)])] += 1
                 else:
-                    q_full = np.bincount(np.asarray(routing[i]).ravel(), minlength=P)[:P]
+                    if empty_quarter or dp_imb:
+                        valid_rows = [np.asarray(routing[i, r_s, :_rank_t_local(r_s)]).ravel()
+                                      for r_s in range(R) if _rank_t_local(r_s) > 0]
+                        q_full = np.bincount(np.concatenate(valid_rows) if valid_rows else np.empty(0, dtype=np.int64), minlength=P)[:P]
+                    else:
+                        q_full = np.bincount(np.asarray(routing[i]).ravel(), minlength=P)[:P]
                 load_metrics.append(_compute_slot_metrics(q_full, R, P, bm))
 
             fn = (lambda: (flush.zero_(), call())) if args.cold_l2 else call
@@ -709,13 +750,23 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
                   f"blk {agg_load['blk_pk']:5.2f} (pk {agg_load['blk_pk_max']:2d}) | "
                   f"act {agg_load['crit_act']:5.2f} (max {agg_load['max_act']:5.2f}, pk {agg_load['max_act_peak']:2d}) | "
                   f"imb blk {agg_load['blk_imb']:.3f} / tok {agg_load['tok_imb']:.3f}", flush=True)
+        push_bytes_per_rank = (16 + ((T * TOPK + 1) // 2) * 4) if eff_sr else (T * TOPK * 12)
         results[name] = dict(
             kind=kind, P=P, block_m=bm, shared_block_m=sbm,
             shared_m_blocks=sh_m_blocks, shared_waves=sh_waves,
-            self_route=eff_sr,
+            self_route=eff_sr, tags=sorted(tags),
             mean_us=float(np.mean(s)), median_us=float(np.median(s)),
+            p10_us=float(np.percentile(s, 10)),
+            p50_us=float(np.median(s)),
             p90_us=float(np.percentile(s, 90)),
+            p99_us=float(np.percentile(s, 99)),
             min_us=float(np.min(s)), max_us=float(np.max(s)),
+            blk_max=float(agg_load.get("blk_pk", 0.0)),
+            blk_mean=float(agg_load.get("blk_mean", 0.0)),
+            act_experts=float(agg_load.get("mean_act", 0.0)),
+            ring_buf_bytes=ring_buf_bytes,
+            sym_buf_bytes=sym_buf_bytes,
+            push_bytes_per_rank=int(push_bytes_per_rank),
             load_metrics=agg_load, per_call=per_call,
         )
         try:
@@ -727,26 +778,36 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
         torch.cuda.empty_cache()
         dist.barrier()
 
-    os.environ["GC_MOE_SELF_ROUTE"] = orig_sr
+    if orig_sr is None:
+        os.environ.pop("GC_MOE_SELF_ROUTE", None)
+    else:
+        os.environ["GC_MOE_SELF_ROUTE"] = orig_sr
 
     check = {}
     if args.check:
-        gc_ref = next((n for n, k, *_ in modes if k == "plain"), None)
+        gc_ref = next((n for n, k, *_, tgs in modes if k == "plain" and ("tr0" not in tgs) and ("dpimb" not in tgs)), None)
+        gc_ref_tr0 = next((n for n, k, *_, tgs in modes if k == "plain" and ("tr0" in tgs)), None)
+        gc_ref_dpimb = next((n for n, k, *_, tgs in modes if k == "plain" and ("dpimb" in tgs)), None)
         mega_ref = next((n for n, k, *_ in modes if k == "mega_plain"), None)
-        ref_names = {gc_ref, mega_ref}
-        for name, kind, _, _, p2l_ov, _ in modes:
+        ref_names = {gc_ref, gc_ref_tr0, gc_ref_dpimb, mega_ref}
+        for name, kind, _, _, p2l_ov, tgs in modes:
             if name in ref_names:
+                results[name]["max_abs_diff"] = 0.0
                 continue
-            ref = mega_ref if kind.startswith("mega_") else gc_ref
+            ref = mega_ref if kind.startswith("mega_") else (
+                gc_ref_tr0 if ("tr0" in tgs) else (gc_ref_dpimb if ("dpimb" in tgs) else gc_ref)
+            )
             if ref is not None and (kind in ("plain", "ora", "eco", "eplb_e2e", "mega_plain", "mega_eplb_e2e")
                                     or (kind in ("eplb", "mega_eplb") and p2l_ov)):
                 max_diff = 0.0
                 for call_id in call_ids:
                     diff = (outputs[name, call_id].float() - outputs[ref, call_id].float()).abs()
-                    max_diff = max(max_diff, torch.nan_to_num(diff.max(), nan=float("inf")).item())
+                    max_diff = max(max_diff, (torch.nan_to_num(diff.max(), nan=float("inf")).item()
+                                              if diff.numel() > 0 else 0.0))
                 d = torch.tensor(max_diff, device=device)
                 dist.all_reduce(d, op=dist.ReduceOp.MAX)
                 check[name] = float(d.item())
+                results[name]["max_abs_diff"] = float(d.item())
         if rank == 0:
             print("check max|diff| vs plain:", check, flush=True)
 
@@ -761,8 +822,7 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
 
 
 def _check_trace_result(result: dict) -> None:
-    mismatches = {name: diff for name, diff in result["check"].items()
-                  if result["results"][name]["kind"] in ("eco", "eplb_e2e") and diff != 0}
+    mismatches = {name: diff for name, diff in result["check"].items() if diff != 0}
     if mismatches:
         raise AssertionError(f'trace outputs differ from the plain reference: {mismatches}')
 

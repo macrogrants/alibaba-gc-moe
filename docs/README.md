@@ -266,12 +266,11 @@ Use `eco_rebalance_place` from `gc_moe.eco` to place single-copy slots before
 replicas on each rank. Build metadata with
 `build_eco_meta(phy2log, num_ranks, num_logical, device)` and pass it as
 `eco_meta` when launching the operator. Stage logical expert IDs in
-`topk_idx`. Use distinct IDs per token. By default every rank uses the same
-live token count. For unequal counts, pass the same `num_tokens_per_rank`
-tuple in process-group rank order and size `y` to the local count. The caller
-can use counts from the batch scheduler or gather the local counts before
-capture. Query routed Block M using the largest count. Warm up before CUDA
-Graph capture and recapture when the count tuple changes. When the placement changes,
+`topk_idx`. Use distinct IDs per token. For unequal token counts across ranks,
+each rank supplies its own `y` rows (`0..capacity`); active TMA push exchanges
+per-rank counts in-band across eager and CUDA Graph launches with no extra host
+argument. Query routed Block M using the maximum token count when pinning a
+cluster-uniform tile, or pass `block_m=0`. Warm up before CUDA Graph capture. When the placement changes,
 retire graphs captured with the old placement and call
 `sym_buffer.release_cached_launches()` on each workspace wrapper that used it.
 This waits for in-flight work and releases the wrapper's prepared weights,

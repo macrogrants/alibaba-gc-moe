@@ -45,6 +45,9 @@ class GCECOSymmBuffer:
         self.group = group
         self.rank_idx = dist.get_rank(group=group)
         self.num_experts = num_experts
+        if num_max_tokens_per_rank <= 0:
+            raise ValueError('num_max_tokens_per_rank must be positive')
+        self.max_tokens_per_rank = int(num_max_tokens_per_rank)
         self.num_max_tokens_per_rank = align(num_max_tokens_per_rank, TOKEN_ALIGNMENT)
         self.num_topk = num_topk
         self.hidden, self.intermediate_hidden = hidden, intermediate_hidden
@@ -76,8 +79,8 @@ class GCECOSymmBuffer:
         else:
             if base.buffer is None or base.handle is None or base.group is not group:
                 raise ValueError('base must be a live allocation in the same group')
-            for name in ('num_experts', 'num_max_tokens_per_rank', 'num_topk', 'hidden',
-                         'intermediate_hidden', 'num_shared_experts', 'mma_type', 'activation'):
+            for name in ('num_experts', 'max_tokens_per_rank', 'num_max_tokens_per_rank', 'num_topk',
+                         'hidden', 'intermediate_hidden', 'num_shared_experts', 'mma_type', 'activation'):
                 if getattr(base, name) != getattr(self, name):
                     raise ValueError(f"incompatible base: {name}")
             if self.layout != base.layout:
@@ -267,18 +270,16 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
                        eplb_logical_experts: int = 0,
                        block_m: int = 0,
                        shared_block_m: int = 0,
-                       shared_single_wave: Optional[bool] = None,
-                       num_tokens_per_rank: Optional[Tuple[int, ...]] = None) -> None:
+                       shared_single_wave: Optional[bool] = None) -> None:
     """Run plain, fused EPLB, or online ECO with this operator's workspace.
 
     For online ECO, create `eco_meta` with `build_eco_meta` and warm up outside
     CUDA Graph capture. Keep metadata immutable for the lifetime of captured
     graphs. For a new placement, build a new table and recapture.
 
-    For unequal local token counts, pass the same ``num_tokens_per_rank``
-    tuple in group rank order on all ranks. Each rank supplies its own number
-    of output rows. CUDA Graphs capture the counts by value, so capture a new
-    graph for a different tuple.
+    For unequal local token counts across ranks, each rank simply passes its
+    own ``y`` rows (`0..capacity`); active TMA push exchanges per-rank counts
+    in-band with no host metadata argument.
     """
     if not isinstance(sym_buffer, GCECOSymmBuffer):
         raise TypeError('ECO GC MoE requires a GCECOSymmBuffer')
@@ -291,4 +292,4 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
            eco_meta=eco_meta, eco_logical_experts=eco_logical_experts,
            eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts,
            block_m=block_m, shared_block_m=shared_block_m,
-           shared_single_wave=shared_single_wave, num_tokens_per_rank=num_tokens_per_rank)
+           shared_single_wave=shared_single_wave)

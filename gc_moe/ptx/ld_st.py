@@ -47,6 +47,58 @@ def ld_volatile_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def st_volatile_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None, [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'st.volatile.global.b32 [$0], $1;', 'l,r,~{memory}',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def warp_ld_tag_u32x4(src: cute.Pointer, active: Uint32, tag_shifted: Uint32,
+                      *, loc=None, ip=None) -> tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Warp-collective self-validating 16B read-only load of epoch-tagged route pairs."""
+    words = llvm.inline_asm(
+        ir.Type.parse('!llvm.struct<(i32,i32,i32,i32)>'),
+        [src.toint(loc=loc, ip=ip).ir_value(),
+         active.ir_value(loc=loc, ip=ip),
+         tag_shifted.ir_value(loc=loc, ip=ip)],
+        '{ .reg .u32 w0, w1, w2, w3, m0, m1, m2, m3, tries; '
+        '.reg .pred act, rdy, all_rdy, nap; '
+        'setp.ne.u32 act, $5, 0; '
+        'mov.b32 w0, $6; mov.b32 w1, $6; mov.b32 w2, $6; mov.b32 w3, $6; '
+        'mov.u32 tries, 0; '
+        'wait_v4: @act ld.volatile.global.v4.b32 {w0, w1, w2, w3}, [$4]; '
+        'and.b32 m0, w0, 0xff000000; and.b32 m1, w1, 0xff000000; '
+        'and.b32 m2, w2, 0xff000000; and.b32 m3, w3, 0xff000000; '
+        'setp.eq.u32 rdy, m0, $6; '
+        'setp.eq.and.u32 rdy, m1, $6, rdy; '
+        'setp.eq.and.u32 rdy, m2, $6, rdy; '
+        'setp.eq.and.u32 rdy, m3, $6, rdy; '
+        'vote.sync.all.pred all_rdy, rdy, 0xffffffff; '
+        '@all_rdy bra.uni done_v4; '
+        'add.u32 tries, tries, 1; setp.gt.u32 nap, tries, 64; '
+        '@nap nanosleep.u32 32; bra.uni wait_v4; '
+        'done_v4: mov.b32 $0, w0; mov.b32 $1, w1; mov.b32 $2, w2; mov.b32 $3, w3; }',
+        '=r,=r,=r,=r,l,r,r,~{memory}', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), words, [i])) for i in range(4))
+
+
+@dsl_user_op
+def ld_global_u64x2(src: cute.Pointer, *, loc=None, ip=None) -> tuple[Uint64, Uint64]:
+    """Read two contiguous 64-bit route indices in one 16-byte vector load."""
+    pair = llvm.inline_asm(
+        ir.Type.parse('!llvm.struct<(i64,i64)>'),
+        [src.toint(loc=loc, ip=ip).ir_value()],
+        'ld.global.v2.u64 {$0, $1}, [$2];',
+        '=l,=l,l', has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return (Uint64(llvm.extractvalue(T.i64(), pair, [0])),
+            Uint64(llvm.extractvalue(T.i64(), pair, [1])))
+
+
+@dsl_user_op
 def ld_volatile_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
     address = ptr.toint(loc=loc, ip=ip).ir_value()
     value = llvm.inline_asm(T.i64(), [address],
@@ -83,6 +135,16 @@ def ld_global_u64(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint64:
                             'ld.global.u64 $0, [$1];', '=l,l',
                             has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
     return Uint64(value)
+
+
+@dsl_user_op
+def ld_global_cg_u32(ptr: cute.Pointer, *, loc=None, ip=None) -> Uint32:
+    """Cache-global 32-bit load bypassing L1."""
+    address = ptr.toint(loc=loc, ip=ip).ir_value()
+    value = llvm.inline_asm(T.i32(), [address],
+                            'ld.global.cg.u32 $0, [$1];', '=r,l',
+                            has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(value)
 
 
 @dsl_user_op
@@ -140,13 +202,12 @@ def prefetch_global_l2(ptr: cute.Pointer, *, loc=None, ip=None) -> None:
 
 @dsl_user_op
 def warp_light_wait_eq_u32(ptr: cute.Pointer, target: Uint32, *, loc=None, ip=None) -> None:
-    """Warp-uniform nanosleep-backed poll followed by one GPU-scope acquire load (zero extra GPR live range)."""
+    """Warp-uniform nanosleep-backed GPU-scope acquire poll (stays in local L2, zero STRONG.SYS)."""
     llvm.inline_asm(
         None, [ptr.toint(loc=loc, ip=ip).ir_value(), target.ir_value(loc=loc, ip=ip)],
         '{ .reg .u32 v; .reg .pred p; '
-        'lw_poll: ld.volatile.global.b32 v, [$0]; setp.ne.u32 p, v, $1; '
-        '@p nanosleep.u32 32; @p bra.uni lw_poll; '
-        'ld.acquire.gpu.u32 v, [$0]; }',
+        'lw_poll: ld.acquire.gpu.global.u32 v, [$0]; setp.ne.u32 p, v, $1; '
+        '@p nanosleep.u32 32; @p bra.uni lw_poll; }',
         'l,r,~{memory}', has_side_effects=True,
         asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
 
@@ -326,6 +387,24 @@ def atom_shared_or_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -
     previous = llvm.inline_asm(
         T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
         'atom.shared.or.b32 $0, [$1], $2;', '=r,r,r',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint32(previous)
+
+
+@dsl_user_op
+def atom_shared_or_u64(ptr: cute.Pointer, value: Uint64, *, loc=None, ip=None) -> Uint64:
+    previous = llvm.inline_asm(
+        T.i64(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        'atom.shared.or.b64 $0, [$1], $2;', '=l,r,l',
+        has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
+    return Uint64(previous)
+
+
+@dsl_user_op
+def atom_shared_sub_u32(ptr: cute.Pointer, value: Uint32, *, loc=None, ip=None) -> Uint32:
+    previous = llvm.inline_asm(
+        T.i32(), [ptr.toint(loc=loc, ip=ip).ir_value(), value.ir_value(loc=loc, ip=ip)],
+        '{ .reg .u32 n; neg.s32 n, $2; atom.shared.add.u32 $0, [$1], n; }', '=r,r,r',
         has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT)
     return Uint32(previous)
 

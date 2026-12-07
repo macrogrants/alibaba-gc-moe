@@ -198,3 +198,19 @@ def prefetch_global_l2(ptr, *, loc=None, ip=None) -> None:
     """Prefetch the line holding `ptr` into L2."""
     llvm.inline_asm(None, [ptr.toint(loc=loc, ip=ip).ir_value()], 'prefetch.global.L2 [$0];', 'l',
                     has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def sqrt_rn_f32(value: Float32, *, loc=None, ip=None) -> Float32:
+    out = llvm.inline_asm(T.f32(), [value.ir_value(loc=loc, ip=ip)],
+                          'sqrt.rn.f32 $0, $1;', '=f,f', has_side_effects=False,
+                          asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return Float32(out)
+
+
+@dsl_user_op
+def ceil_f32_to_i32(value: Float32, *, loc=None, ip=None) -> cutlass.Int32:
+    out = llvm.inline_asm(T.i32(), [value.ir_value(loc=loc, ip=ip)],
+                          'cvt.rpi.s32.f32 $0, $1;', '=r,f', has_side_effects=False,
+                          asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip)
+    return cutlass.Int32(out)

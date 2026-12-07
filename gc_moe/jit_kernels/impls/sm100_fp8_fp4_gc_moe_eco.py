@@ -14,8 +14,9 @@ import os
 from pathlib import Path
 import re
 
-from cutlass import Float32, Uint32
+from cutlass import Float32, Uint32, Uint64
 from cutlass.cute.runtime import from_dlpack
+import numpy as np
 import torch
 from cuda.bindings import driver as cu
 
@@ -24,26 +25,24 @@ from ...common.tma_copy import use_small_tile_path
 from ...eco.meta import (
     ECO_META_COPY_WORDS,
     ECO_META_HEADER_WORDS,
-    ECO_META_UNIT_OFFSET,
+    build_eco_tables,
     validate_eco_meta,
 )
 from ...impls.sm100_fp8_fp4_gc_moe_eco import GCMoERoleKernel
 from ...layout.sym_buffer import SYM_BUFFER_VALUE_WORDS
 from ...layout.gc_moe_eco import (
-    ECO_COUNT_MASK,
     ECO_SIGNAL_OFFSETS,
-    ECO_UNIT_THREADS,
-    MAX_RANKS,
     SIGNAL_OFFSETS,
     align,
     ceil_div,
+    eco_dyn_copymask_offset,
+    eco_recv_counts_offset,
 )
 from ...eco.plan import (
     ECO_PLAN_ROLE,
     compile_eco_plan,
     eco_plan_cache_key,
     eco_plan_config,
-    eco_unit_config,
 )
 from ...runtime.gc_moe_eco import RoleBinary, get_context
 from ...runtime.jit import (
@@ -62,6 +61,7 @@ from ..heuristics.gc_moe_eco import (
     get_combine_geometry,
     get_role_config,
     num_max_live_pool_blocks,
+    parse_block_m_table,
 )
 from .runtime_utils import (
     TmaDescriptorSpec,
@@ -208,13 +208,25 @@ def _get_gc_moe_nvlink_barrier_timeout_secs() -> int:
     return seconds
 
 
+def _token_bucket(tokens: int) -> int:
+    if tokens <= 16:
+        return 16
+    if tokens <= 32:
+        return 32
+    if tokens <= 64:
+        return 64
+    if tokens <= 128:
+        return 128
+    return ((tokens + 127) // 128) * 128
+
+
 def _routed_weight_linger(config, num_topk: int) -> bool:
     """Linger when the uniform-routing estimate gives an expert two or more m-blocks.
 
     The gate compares average tokens per expert against the tile, so skewed
     routing can leave some experts below one m-block and others above it.
     """
-    tokens_per_expert = ceil_div(config.tokens * num_topk, config.local_experts)
+    tokens_per_expert = ceil_div(_token_bucket(config.tokens) * num_topk, config.local_experts)
     return tokens_per_expert >= 2 * config.block_m
 
 
@@ -317,14 +329,6 @@ class _SymBufferValue(ctypes.Structure):
     _fields_ = (('base', ctypes.c_int64),
                 ('offsets', ctypes.c_int64 * 72),
                 ('rank_idx', ctypes.c_uint32))
-
-
-_RankTokens = ctypes.c_uint64 * MAX_RANKS
-
-
-class _DispatchPeerValue(ctypes.Structure):
-    """Peer addresses followed by the source-rank token counts by value."""
-    _fields_ = (('peers', _SymBufferValue), ('tokens', _RankTokens))
 
 
 def _sym_buffer_value(sym_buffer) -> _SymBufferValue:
@@ -522,11 +526,10 @@ def _assemble_role_value_params(ptx: str, role: int,
                                 use_small_tile_path: bool,
                                 ptxas_options: tuple[str, ...] = PTXAS_OPTIONS,
                                 eco: bool = False,
-                                xorder: bool = False,
-                                rank_tokens: bool = False) -> tuple[str, bytes, str]:
+                                xorder: bool = False) -> tuple[str, bytes, str]:
     """Build each role with relative peer value, plus role2's value maps.
 
-    ECO: role1 has a static metadata pointer; roles 2/3 have a trailing single-copy slot count.
+    ECO: role1 has a static metadata pointer; roles 2/3 have a trailing fixed-slot bitmask/pointer.
     The role2 scalar is reordered ahead of the value maps without changing their PTX parameter ordinals."""
     map_count = 22 if use_small_tile_path else 18
     ptx = _clean_cute_ptx(ptx)
@@ -539,7 +542,7 @@ def _assemble_role_value_params(ptx: str, role: int,
                 3: ('ptr', 'ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr',
                     'f32', 'f32')}[role]
     if eco and role in (2, 3):
-        expected += ('u32',)
+        expected += ('u64',)
     formals = _entry_formals(ptx)
     if len(formals) != len(expected):
         raise RuntimeError(f"role{role} CuTe parameter count changed")
@@ -551,7 +554,7 @@ def _assemble_role_value_params(ptx: str, role: int,
             raise RuntimeError(f"role{role} CuTe formal {index} changed")
     if 'cvta.to.param::entry.u64' not in ptx or 'ld.param.u64' not in ptx:
         raise RuntimeError(f"role{role} peer parameter load path is missing")
-    peer_size = ctypes.sizeof(_DispatchPeerValue if rank_tokens else _SymBufferValue)
+    peer_size = ctypes.sizeof(_SymBufferValue)
     ptx = _rewrite_value_formal(ptx, 1, peer_size, 8)
     if role == 2:
         for map_ordinal in (4, *range(7, map_count + 6)):
@@ -568,8 +571,7 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
                  nvlink_timeout_secs: int, routed_weight_linger: bool,
                  self_route_on: bool, use_pull_pipeline: bool,
                  role_resources: tuple,
-                 combine_resources: tuple, compiler_identity: CompilerIdentity,
-                 scan_tokens: int | None) -> tuple:
+                 combine_resources: tuple, compiler_identity: CompilerIdentity) -> tuple:
     status, cuda_context = cu.cuCtxGetCurrent()
     if status != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cannot query CUDA context: {status}")
@@ -582,7 +584,8 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
             tuple(sym_buffer.peer_addresses), sym_buffer.rank_idx,
             sym_buffer.group.size(), sym_buffer.num_experts,
             sym_buffer.num_max_tokens_per_rank,
-            config.tokens, scan_tokens, config.block_m, config.shared_block_m,
+            getattr(sym_buffer, 'max_tokens_per_rank', sym_buffer.num_max_tokens_per_rank),
+            _token_bucket(config.tokens), config.block_m, config.shared_block_m,
             config.hidden, config.intermediate,
             config.local_experts, config.shared_experts,
             config.shared_weight_gran_k, config.clamp != inf,
@@ -593,7 +596,7 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
             self_route_on, use_pull_pipeline,
             role_resources, combine_resources,
             layout.nbytes, layout.ring_tokens, layout.sf_ring_tokens,
-            _tensor_metadata(y),
+            (y.shape[1], y.stride(1), str(y.dtype)),
             _tensor_metadata(stats) if stats is not None else None,
             *(item for tensor in weights
               for item in (tensor.data_ptr(), tuple(tensor.shape),
@@ -620,14 +623,14 @@ def _binary_key(compiler_identity: CompilerIdentity, role_kernels: tuple,
                  for kernel in role_kernels),
            role_resources, combine_resources,
            sym_buffer.layout.nbytes,
-           _tensor_metadata(sym_buffer.buffer), _tensor_metadata(y),
+           _tensor_metadata(sym_buffer.buffer), (y.shape[1], y.stride(1), str(y.dtype)),
            tuple(_tensor_metadata(tensor) for tensor in weights),
            _tensor_metadata(stats) if stats is not None else None)
     return key
 
 
 def _check_supported(config, sym_buffer) -> None:
-    if (not 1 <= sym_buffer.group.size() <= MAX_RANKS or
+    if (not 1 <= sym_buffer.group.size() <= 72 or
             not 1 <= config.local_experts <= 512 or
             sym_buffer.group.size() * config.local_experts > 2048 or
             not 0 < sym_buffer.num_topk or
@@ -679,8 +682,6 @@ def prepare_role_binaries(config, y: torch.Tensor,
     if config.shared_experts != sym_buffer.num_shared_experts:
         raise ValueError('configuration and symmetric-buffer shared experts disagree')
     eco = eco_meta is not None
-    rank_tokens = config.num_tokens_per_rank
-    scan_tokens = max(rank_tokens) if rank_tokens else config.tokens
     eco_logical = 0
     lean_placement = False
     if eco:
@@ -690,8 +691,6 @@ def prepare_role_binaries(config, y: torch.Tensor,
             raise ValueError('EcoMeta must be a contiguous int32 vector on the workspace CUDA device')
         if not sym_buffer.layout.eco:
             raise ValueError('online ECO requires a symmetric workspace with the ECO layout')
-        if scan_tokens > ECO_COUNT_MASK:
-            raise ValueError('ECO token count exceeds the planner count format')
         eco_dispatch_meta, eco_fixed_by_rank, eco_logical, lean_placement = _eco_dispatch_meta(
             cache.dispatch_metas, eco_meta, eco_logical_experts,
             sym_buffer.num_experts, sym_buffer.group.size())
@@ -707,10 +706,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
             raise ValueError(f'eplb_meta must be contiguous CUDA int32[{exp_words}]')
     if context is None:
         context = get_context(num_ranks=sym_buffer.group.size())
-    from ...layout.gc_moe_eco import ECO_MAX_ROUTES as _max_routes
-    eco_combine_exact = 2 if (eco and sym_buffer.num_max_tokens_per_rank * sym_buffer.num_topk <= _max_routes) else 0
     dispatch_sms = context.dispatch_sms
-    # Online ECO always uses the self-route scan.
+    # Online ECO always uses the self-route scan; v5 Active TMA Push also handles EPLB/plain sr=1.
     self_route_on = True if eco else (os.environ.get('GC_MOE_SELF_ROUTE', '0') == '1')
     role_configs = tuple(get_role_config(role, config.block_m,
                                          sym_buffer.num_experts,
@@ -724,17 +721,23 @@ def prepare_role_binaries(config, y: torch.Tensor,
     use_pull_pipeline = (dispatch_config.pull_bytes == config.hidden and
                          dispatch_config.pull_stages == 2 and
                          os.environ.get('GC_MOE_PULL_PIPE', '1') == '1')
-    pull_staging_bytes = dispatch_config.routing_warps * dispatch_config.pull_stages * dispatch_config.pull_bytes
-    if eco:
+    pull_staging_bytes = max(
+        dispatch_config.routing_warps * dispatch_config.pull_stages * dispatch_config.pull_bytes,
+        dispatch_config.shared_layout.cd - dispatch_config.shared_layout.pull,
+    )
+    route_max_tokens = getattr(sym_buffer, 'max_tokens_per_rank', sym_buffer.num_max_tokens_per_rank)
+    tok_bkt = _token_bucket(config.tokens)
+    if self_route_on:
         waves = ceil_div(sym_buffer.group.size(), dispatch_sms)
-        scan_bytes = waves * align(scan_tokens * sym_buffer.num_topk * 8, 16)
-        if waves > dispatch_config.routing_warps or scan_bytes > pull_staging_bytes:
-            raise ValueError('ECO self-route scan exceeds the dispatch staging capacity')
-    local_rep_candidate = scan_tokens * sym_buffer.num_topk <= 128 and config.local_experts <= 12
-    eco_fused_plan = eco and can_fuse_eco_plan(
+        push_fast_b = align(16 + ceil_div(tok_bkt * sym_buffer.num_topk, 2) * 4, 64)
+        wave_stage_b = max(16, align(route_max_tokens * sym_buffer.num_topk * 2, 16))
+        req_pull_b = push_fast_b + waves * wave_stage_b
+        if waves > dispatch_config.routing_warps or req_pull_b > pull_staging_bytes:
+            raise ValueError('routing meta rows exceed dispatch pull staging')
+    eco_local_rep = bool(eco and sym_buffer.group.size() <= 64)
+    eco_fused_plan = bool(eco and can_fuse_eco_plan(
         sym_buffer.num_experts, sym_buffer.group.size(), eco_logical, dispatch_sms, dispatch_config,
-        local_rep=local_rep_candidate, use_pull_pipeline=use_pull_pipeline)
-    eco_local_rep = eco_fused_plan and local_rep_candidate
+        local_rep=eco_local_rep, use_pull_pipeline=use_pull_pipeline))
     compute_sms = (context.compute_sms if eco_fused_plan else context.compute_sms - 2) if eco else context.compute_sms
     device = sym_buffer.buffer.device
     weight_pairs = (l1_weights, l2_weights)
@@ -767,27 +770,33 @@ def prepare_role_binaries(config, y: torch.Tensor,
     eco_plan_grid = (0 if eco_fused_plan else 1) if eco else 0
     eco_plan_cfg = eco_plan_config(
         sym_buffer.num_experts, sym_buffer.group.size(), eco_logical,
-        scan_tokens, eco_unit_config(sym_buffer.group.size(), config.block_m),
+        route_max_tokens, config.block_m,
         dispatch_sms=dispatch_sms,
         off_epoch=SIGNAL_OFFSETS['recv_parity'],
         off_reps_ready=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_reps_ready'],
         off_plan_ready=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_plan_ready'],
         off_quota=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_quota'],
         off_quota_start=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_quota_start'],
+        off_eco_recv_counts=layout.eco_base + eco_recv_counts_offset(
+            sym_buffer.group.size(), sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank),
+        off_dyn_copymask=layout.eco_base + eco_dyn_copymask_offset(
+            sym_buffer.group.size(), sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank),
         off_routed_pool_blocks=SIGNAL_OFFSETS['routed_pool_blocks'],
         off_recv_count_sum=SIGNAL_OFFSETS['expert_recv_count_sum'],
         off_eco_counts=layout.eco_base + ECO_SIGNAL_OFFSETS['eco_counts'],
         fused=eco_fused_plan,
         local_rep=eco_local_rep,
         lean_placement=lean_placement,
+        auto_bm=config.auto_block_m,
+        bm_table=parse_block_m_table() if config.auto_block_m else (),
+        emit_dyn_copymask=True,
     ) if eco else None
     eco_plan_key = eco_plan_cache_key(eco_plan_cfg) if eco else ''
     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
                        shared_l1_weights, shared_l2_weights, stats,
                        nvlink_timeout_secs, routed_weight_linger, self_route_on, use_pull_pipeline,
-                       role_resources, combine_resources, compiler_identity,
-                       scan_tokens if rank_tokens is not None else None) + (
-                           (eco_logical, eco_combine_exact, eco_fused_plan, eco_plan_grid, eco_plan_key)
+                       role_resources, combine_resources, compiler_identity) + (
+                           (eco_logical, eco_fused_plan, eco_plan_grid, eco_plan_key)
                            if eco else ()) + ((eplb_logical,) if eplb else ())
     prepared = cache.prepared.get(key)
     if prepared is None:
@@ -815,7 +824,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                     role_kernel = GCMoERoleKernel(
                         role, dispatch_sms, compute_sms,
                         config.block_m, config.hidden, config.intermediate,
-                        config.tokens, sym_buffer.group.size(), config.local_experts,
+                        tok_bkt, sym_buffer.group.size(), config.local_experts,
                         config.shared_experts,
                         sym_buffer.num_max_tokens_per_rank,
                         finalize_output=role == 3,
@@ -836,8 +845,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         use_pull_pipeline=role == 1 and use_pull_pipeline,
                         self_route=self_route_on,
                         shared_block_m=config.shared_block_m,
-                        scan_tokens=scan_tokens if role == 1 and rank_tokens else None,
-                        eco_plan_config=eco_plan_cfg if (role == 1 and eco_fused_plan) else None)
+                        eco_local_rep=eco_local_rep,
+                        eco_plan_config=eco_plan_cfg if (role == 1 and eco_fused_plan) else None,
+                        route_capacity=route_max_tokens)
                     role_kernels.append(role_kernel)
                 binary_key = _binary_key(
                     compiler_identity, tuple(role_kernels), role_resources,
@@ -854,11 +864,12 @@ def prepare_role_binaries(config, y: torch.Tensor,
                     role3_map_view = from_dlpack(map_storage[:2304])
                     eco_meta_view = from_dlpack(eco_dispatch_meta) if eco else None
                     eplb_meta_view = from_dlpack(eplb_meta) if eplb else None
-                    y_view = from_dlpack(y)
+                    y_view = from_dlpack(
+                        sym_buffer.buffer.view(torch.bfloat16)[:config.hidden].view(1, config.hidden))
                     stats_view = from_dlpack(stats) if stats is not None else signal_view
                     rank_view, token_view = Uint32(0), Uint32(0)
                     clamp_view, alpha_view = Float32(0.0), Float32(1.0)
-                    fixed_view = Uint32(0) if eco else None
+                    fixed_view = Uint64(0) if eco else None
                     compiled_binaries = []
                     for index, (role, role_kernel) in enumerate(zip((1, 2, 3), role_kernels)):
                         compile_args = ((signal_view, peer_view, rank_view, token_view,
@@ -879,16 +890,13 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         elif eco and role == 3:
                             compile_args += (None,) * 21 + (fixed_view,)
                         ptxas_options = compiler_identity.ptxas_options
-                        if eco_fused_plan and role == 1:
-                            ptxas_options = (*ptxas_options, '--maxrregcount=80')
                         cubin = compile_kernel(
                             role_kernel, compile_args, compiler_identity,
                             lambda ptx, dump_dir, _po=ptxas_options: _assemble_role_value_params(
                                 ptx, role, dump_dir, target=compiler_target,
                                 use_small_tile_path=small_tile_path,
                                 ptxas_options=_po,
-                                eco=eco, xorder=eplb and role == 1,
-                                rank_tokens=bool(rank_tokens) and role == 1))
+                                eco=eco, xorder=eplb and role == 1))
                         role_config = role_configs[index]
                         compiled_binaries.append(RoleBinary(
                             role, cubin, role_config.dynamic_smem,
@@ -902,7 +910,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                             compile_eco_plan(eco_plan_cfg, compiler_identity,
                                              compiler_target),
                             eco_plan_cfg.smem_bytes,
-                            ECO_UNIT_THREADS,
+                            eco_plan_cfg.threads,
                             eco_plan_grid))
                     return compiled_binaries
 
@@ -928,10 +936,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
     y_arg = ctypes.c_void_p(y.data_ptr())
     stats_arg = ctypes.c_void_p(stats.data_ptr() if stats is not None else
                                sym_buffer.buffer.data_ptr())
-    fixed_args = (ctypes.c_uint32(eco_fixed_by_rank[sym_buffer.rank_idx]),) if eco else ()
+    fixed_args = (ctypes.c_uint64(eco_fixed_by_rank[sym_buffer.rank_idx]),) if eco else ()
     if eco:
-        dispatch_peers = _DispatchPeerValue(peer_arg, _RankTokens(*rank_tokens)) if rank_tokens else peer_arg
-        role1_args = (signal_arg, dispatch_peers, rank_arg, token_arg,
+        role1_args = (signal_arg, peer_arg, rank_arg, token_arg,
                       ctypes.c_void_p(eco_dispatch_meta.data_ptr()), clamp_arg, alpha_arg)
     elif eplb:
         role1_args = (signal_arg, peer_arg, rank_arg, token_arg,
@@ -957,14 +964,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
 
 def _eco_dispatch_meta(cache: dict, eco_meta: torch.Tensor, num_logical: int, num_physical: int,
                        num_ranks: int) -> tuple[torch.Tensor, tuple[int, ...], int, bool]:
-    """Fixed-size dispatch metadata and each rank's static single-copy prefix.
-
-    Copy the validated prefix and planner section into a fixed-size table with
-    derived copy masks and slot information. Both planner variants use this copy.
-    Retain the source tensor to prevent allocator pointer reuse from hitting an unrelated cached placement.
-    A placement must stay immutable while a graph using it can replay: changing it requires preparing the
-    derived table again and recapturing the graph's by-value single-copy slot counts.
-    """
+    """Build compact contiguous dispatch + planner metadata supporting arbitrary replica configurations
+    (arbitrary `K_rep`, arbitrary replica slots per rank `0..S`, passive same-rank copies, and arbitrary
+    intra-rank fixed/replica slot order) without the legacy 32 KB `unit_pad`."""
     version = None if eco_meta.is_inference() else eco_meta._version
     key = (eco_meta.device, eco_meta.data_ptr(), eco_meta.numel(), version,
            num_logical, num_physical, num_ranks)
@@ -976,37 +978,25 @@ def _eco_dispatch_meta(cache: dict, eco_meta: torch.Tensor, num_logical: int, nu
         num_logical = validate_eco_meta(meta, num_ranks, num_physical, num_logical or None)
         phy_offset = ECO_META_HEADER_WORDS + num_logical * ECO_META_COPY_WORDS
         fixed_offset = phy_offset + num_physical
-        phy2log = meta[phy_offset:fixed_offset].tolist()
-        prefix_words = fixed_offset + num_ranks
-        fixed = tuple(int(x) for x in meta[fixed_offset:prefix_words].tolist())
+        phy2log_np = meta[phy_offset:fixed_offset].numpy().astype(np.int64)
         local = num_physical // num_ranks
-        # Only single-copy slots receive routing-time count pushes. The plan kernel materializes
-        # replica slots' per-source counts into their native receive-count rows, so the pull path
-        # reads every slot identically; passive copies have zero quota and need no count publication.
-        info = [int(expert) | ((1 << 31) if slot % local < fixed[slot // local] else 0)
-                for slot, expert in enumerate(phy2log)]
+        tbl = build_eco_tables(phy2log_np, num_ranks, num_logical)
+        act = tbl['act']
+        is_fixed = tbl['is_fixed']
+        n_fix = tbl['n_fix']
+
+        info = [int(phy2log_np[slot]) | ((1 << 31) if bool(is_fixed[slot]) else 0)
+                for slot in range(num_physical)]
         tail = torch.tensor([v - (1 << 32) if v >= (1 << 31) else v for v in info], dtype=torch.int32)
-        copy_count = [0] * num_logical
-        for expert in phy2log:
-            copy_count[int(expert)] += 1
         replica_id = [0] * num_logical
         replica_count = 0
-        for expert, count in enumerate(copy_count):
-            if count > 1:
+        for expert in range(num_logical):
+            if len(act[expert]) > 1:
                 replica_count += 1
                 replica_id[expert] = replica_count
         rep = torch.tensor(replica_id + [replica_count], dtype=torch.int32)
-        copy_mask = []
-        for expert in range(num_logical):
-            mask = 0
-            base = ECO_META_HEADER_WORDS + expert * ECO_META_COPY_WORDS
-            for word_index in range(ECO_META_COPY_WORDS):
-                word = int(meta[base + word_index])
-                for shift in (0, 16):
-                    copy_slot = (word >> shift) & 0xffff
-                    if copy_slot < 0x8000 and copy_slot < num_physical:
-                        mask |= 1 << (copy_slot // local)
-            copy_mask.append(mask)
+
+        copy_mask = [sum(1 << (s // local) for s in act[expert]) for expert in range(num_logical)]
         if num_ranks <= 32:
             masks = torch.tensor([v - (1 << 32) if v >= (1 << 31) else v for v in copy_mask], dtype=torch.int32)
         else:
@@ -1017,29 +1007,111 @@ def _eco_dispatch_meta(cache: dict, eco_meta: torch.Tensor, num_logical: int, nu
                 masks64.append(lo - (1 << 32) if lo >= (1 << 31) else lo)
                 masks64.append(hi - (1 << 32) if hi >= (1 << 31) else hi)
             masks = torch.tensor(masks64, dtype=torch.int32)
-        # Pack the canonical slot and replica bit into two uint16 entries per
-        # word so Role 1 can stage the canonical table with contiguous reads.
+
+        # Balance canonical copy owners across 4-GPU nodes and ranks:
+        g_node = 4 if (num_ranks >= 8 and num_ranks % 4 == 0) else 1
+        num_nodes = (num_ranks + g_node - 1) // g_node
+        node_readers = [0] * num_nodes
+        rank_readers = [0] * num_ranks
+        node_cnt = [0] * num_nodes
+        rank_cnt = [0] * num_ranks
+        canon_slot = [slots[0] for slots in act]
+        copies_t = torch.full((num_logical * ECO_META_COPY_WORDS,), -1, dtype=torch.int32)
+        for e in range(num_logical):
+            if len(act[e]) == 1:
+                padded = [act[e][0]] + [0xffff] * 31
+                row_words = []
+                for wi in range(ECO_META_COPY_WORDS):
+                    w32 = (padded[2 * wi] & 0xffff) | ((padded[2 * wi + 1] & 0xffff) << 16)
+                    row_words.append(w32 - (1 << 32) if w32 >= (1 << 31) else w32)
+                copies_t[e * ECO_META_COPY_WORDS:(e + 1) * ECO_META_COPY_WORDS] = torch.tensor(row_words, dtype=torch.int32)
+        rep_experts = [e for e in range(num_logical) if len(act[e]) >= 2]
+        rep_experts.sort(key=lambda e: (-len(act[e]), e))
+        for e in rep_experts:
+            slots = act[e]
+            best_s = min(
+                slots,
+                key=lambda s: (
+                    node_readers[(s // local) // g_node],
+                    rank_readers[s // local],
+                    node_cnt[(s // local) // g_node],
+                    rank_cnt[s // local],
+                    s,
+                ),
+            )
+            r_best = best_s // local
+            n_best = r_best // g_node
+            readers = len(slots) - 1
+            node_readers[n_best] += readers
+            rank_readers[r_best] += readers
+            node_cnt[n_best] += 1
+            rank_cnt[r_best] += 1
+            canon_slot[e] = best_s
+            ordered = [best_s] + [s for s in slots if s != best_s]
+            padded = ordered + [0xffff] * (32 - len(ordered))
+            row_words = []
+            for wi in range(ECO_META_COPY_WORDS):
+                w32 = (padded[2 * wi] & 0xffff) | ((padded[2 * wi + 1] & 0xffff) << 16)
+                row_words.append(w32 - (1 << 32) if w32 >= (1 << 31) else w32)
+            copies_t[e * ECO_META_COPY_WORDS:(e + 1) * ECO_META_COPY_WORDS] = torch.tensor(row_words, dtype=torch.int32)
+
         pk16 = []
         for e2 in range(0, num_logical, 2):
-            w0 = int(meta[ECO_META_HEADER_WORDS + e2 * ECO_META_COPY_WORDS])
-            c0 = (w0 & 0xffff) | (0x8000 if copy_mask[e2].bit_count() > 1 else 0)
-            w1 = int(meta[ECO_META_HEADER_WORDS + (e2 + 1) * ECO_META_COPY_WORDS])
-            c1 = (w1 & 0xffff) | (0x8000 if copy_mask[e2 + 1].bit_count() > 1 else 0)
+            c0 = (canon_slot[e2] & 0x7fff) | (0x8000 if len(act[e2]) >= 2 else 0)
+            c1 = (canon_slot[e2 + 1] & 0x7fff) | (0x8000 if len(act[e2 + 1]) >= 2 else 0)
             v32 = c0 | (c1 << 16)
             pk16.append(v32 - (1 << 32) if v32 >= (1 << 31) else v32)
         pk16_t = torch.tensor(pk16, dtype=torch.int32)
-        base_parts = torch.cat((meta[:prefix_words], tail, rep, masks, pk16_t))
-        usec = meta[int(meta[ECO_META_UNIT_OFFSET]):]
-        unit_pad_words = 8192
-        pad_align = (-base_parts.numel()) % 4
-        uoff_new = base_parts.numel() + pad_align
-        if usec.numel() > unit_pad_words:
-            raise ValueError('ECO unit section exceeds fixed fused-metadata pad')
-        unit_pad = torch.zeros(pad_align + unit_pad_words, dtype=torch.int32)
-        unit_pad[pad_align:pad_align + usec.numel()].copy_(usec)
-        base_parts[ECO_META_UNIT_OFFSET] = uoff_new
-        dispatch_meta = torch.cat((base_parts, unit_pad)).to(eco_meta.device)
-        cached = cache[key] = (eco_meta, dispatch_meta, fixed, num_logical, bool(int(usec[3])))
+
+        header_t = meta[:ECO_META_HEADER_WORDS].clone()
+        phy2log_t = meta[phy_offset:fixed_offset].to(torch.int32)
+        num_fixed_t = torch.tensor(list(n_fix), dtype=torch.int32)
+        fixed_mask_np = tbl['fixed_mask']
+        fixed_mask_t = torch.from_numpy(fixed_mask_np.reshape(-1).view('int32').copy())
+        rank_rep_t = torch.cat([
+            torch.from_numpy(tbl['rank_n_rep'].view('int32').copy()),
+            torch.from_numpy(tbl['rank_rep_pack'].reshape(-1).view('int32').copy()),
+        ])
+        lean_t = torch.from_numpy(tbl['lean_words'].copy())
+        csr_t = torch.from_numpy(tbl['csr_words'].copy())
+
+        is_lean = bool(tbl['is_lean'])
+        K_rep, U_rep = int(tbl['K_rep']), int(tbl['U_rep'])
+        header_t[13] = K_rep if is_lean else 0
+        u_hdr = (K_rep & 0xffff) | ((U_rep & 0xffff) << 16)
+        header_t[14] = u_hdr - (1 << 32) if u_hdr >= (1 << 31) else u_hdr
+
+        hot_pre = torch.cat([header_t, pk16_t, phy2log_t, num_fixed_t, fixed_mask_t, rank_rep_t, masks])
+        lean_pad = (-hot_pre.numel()) % 4
+        csr_off = hot_pre.numel() + lean_pad + lean_t.numel()
+        header_t[15] = csr_off
+        hot_pre[13] = header_t[13]
+        hot_pre[14] = header_t[14]
+        hot_pre[15] = header_t[15]
+
+        dispatch_cpu = torch.cat([
+            hot_pre,
+            torch.zeros(lean_pad, dtype=torch.int32),
+            lean_t,
+            csr_t,
+            copies_t,
+            tail,
+            rep,
+        ])
+        dispatch_meta = dispatch_cpu.to(device=eco_meta.device, dtype=torch.int32).contiguous()
+
+        em_w = (local + 31) // 32
+        fixed_mask_word_off = ECO_META_HEADER_WORDS + num_logical // 2 + num_physical + num_ranks
+        if local <= 64:
+            fixed_arg = tuple(
+                int(fixed_mask_np[r, 0]) | ((int(fixed_mask_np[r, 1]) << 32) if em_w > 1 else 0)
+                for r in range(num_ranks)
+            )
+        else:
+            base_ptr = int(dispatch_meta.data_ptr()) + fixed_mask_word_off * 4
+            fixed_arg = tuple(base_ptr + r * em_w * 4 for r in range(num_ranks))
+
+        cached = cache[key] = (eco_meta, dispatch_meta, fixed_arg, num_logical, is_lean)
     return cached[1:]
 
 
@@ -1053,5 +1125,4 @@ def launch_gc_moe(config, y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights, stats, context,
         eco_meta=eco_meta, eco_logical_experts=eco_logical_experts,
         eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts)
-    context.launch(binaries, arguments, cache=sym_buffer._launch_cache,
-                   rank_tokens_bytes=ctypes.sizeof(_RankTokens) if config.num_tokens_per_rank else 0)
+    context.launch(binaries, arguments, cache=sym_buffer._launch_cache)

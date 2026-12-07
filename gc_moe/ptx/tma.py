@@ -231,6 +231,14 @@ def tma_store_wait_0(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def tma_store_wait_read_0(*, loc=None, ip=None) -> None:
+    """Wait until committed S2G stores have finished reading shared memory."""
+    llvm.inline_asm(None, [], 'cp.async.bulk.wait_group.read 0;', '~{memory}',
+                    has_side_effects=True, asm_dialect=llvm.AsmDialect.AD_ATT,
+                    loc=loc, ip=ip)
+
+
+@dsl_user_op
 def copy_async_16(dst: cute.Pointer, src: cute.Pointer, size: Uint32,
                   *, loc=None, ip=None):
     llvm.inline_asm(None, [dst.toint().ir_value(), src.toint().ir_value(), size.ir_value()],

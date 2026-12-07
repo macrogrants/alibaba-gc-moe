@@ -195,8 +195,8 @@ def run_readiness(*, shared: int, description: str) -> None:
     suite = 'eco_se' if shared else 'eco'
     args = _arguments(description, suite)
     ranks = int(os.environ.get('WORLD_SIZE', '0'))
-    if ranks not in (4, 8) or int(os.environ.get('LOCAL_WORLD_SIZE', '0')) != ranks:
-        raise SystemExit('launch with torchrun on one node with four or eight ranks')
+    if ranks not in (4, 8):
+        raise SystemExit('launch with torchrun with four or eight ranks')
     device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
     torch.cuda.set_device(device)
     if torch.cuda.get_device_capability(device) not in ((10, 0), (10, 3)):
