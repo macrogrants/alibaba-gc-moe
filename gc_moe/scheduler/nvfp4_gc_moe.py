@@ -36,6 +36,10 @@ class GCBlockPhase(IntEnum):
 TASK_WORDS = 8
 TASK_BYTES = 32
 SCHEDULE_STAGES = 2
+# Minimum single-expert row blocks for column-major W2 claims.
+MIN_COLUMN_REUSE_BLOCKS = 8
+# Bound for the shallow multi-expert scheduling policy, in routed M blocks.
+MAX_SHALLOW_EXPERT_BLOCKS = 3
 TASK_EMPTY_CONSUMERS = 512
 
 
@@ -43,13 +47,13 @@ TASK_EMPTY_CONSUMERS = 512
 def publish_task32(task_ptr: cute.Pointer, full_ptr: cute.Pointer,
                    stage: Int32, peer_cta: Int32,
                    block_phase: Uint32, local_expert: Uint32,
-                   m_block: Uint32, n_cluster: Uint32,
+                   weight_reuse_blocks: Uint32, n_cluster: Uint32,
                    pool_block: Uint32, valid_m: Uint32,
                    shape_n: Uint32, shape_k: Uint32) -> None:
     cute.arch.mbarrier_arrive_and_expect_tx(full_ptr + stage, TASK_BYTES, peer_cta)
     base = stage * TASK_WORDS
     st_async_cluster_u32x4(task_ptr, full_ptr + stage, peer_cta, base,
-                  block_phase, local_expert, m_block, n_cluster)
+                  block_phase, local_expert, weight_reuse_blocks, n_cluster)
     st_async_cluster_u32x4(task_ptr, full_ptr + stage, peer_cta, base + 4,
                   pool_block, valid_m, shape_n, shape_k)
 
@@ -81,13 +85,13 @@ def publish_iteration(task_ptr: cute.Pointer, full_ptr: cute.Pointer,
                       iteration: Uint32,
                       lane: Int32, block_phase: Uint32,
                       local_expert: Uint32,
-                      m_block: Uint32, n_cluster: Uint32,
+                      weight_reuse_blocks: Uint32, n_cluster: Uint32,
                       pool_block: Uint32, valid_m: Uint32,
                       shape_n: Uint32, shape_k: Uint32) -> None:
     stage = Int32(iteration % 2)
     if lane < 2:
         publish_task32(task_ptr, full_ptr, stage, lane,
-                       block_phase, local_expert, m_block, n_cluster,
+                       block_phase, local_expert, weight_reuse_blocks, n_cluster,
                        pool_block, valid_m, shape_n, shape_k)
     cute.arch.sync_warp()
 
@@ -114,7 +118,7 @@ def publish_shared_phase(task_ptr: cute.Pointer, full_ptr: cute.Pointer,
             n_cluster = cluster_idx % Uint32(n_clusters)
             valid_m = min(Uint32(block_m), Uint32(num_tokens) - m_block * Uint32(block_m))
             publish_iteration(task_ptr, full_ptr, iteration,
-                              lane, phase, Uint32(0), m_block, n_cluster, m_block,
+                              lane, phase, Uint32(0), m_blocks, n_cluster, m_block,
                               valid_m, Uint32(shape_n), Uint32(shape_k))
             iteration += Uint32(1)
             # Match the reference's wait before the static path's failed claim.
@@ -136,7 +140,7 @@ def publish_shared_phase(task_ptr: cute.Pointer, full_ptr: cute.Pointer,
                         n_cluster = task_idx // m_blocks
                 valid_m = min(Uint32(block_m), Uint32(num_tokens) - m_block * Uint32(block_m))
                 publish_iteration(task_ptr, full_ptr, iteration,
-                                  lane, phase, Uint32(0), m_block, n_cluster, m_block,
+                                  lane, phase, Uint32(0), m_blocks, n_cluster, m_block,
                                   valid_m, Uint32(shape_n), Uint32(shape_k))
                 iteration += Uint32(1)
     return iteration
@@ -149,7 +153,7 @@ def locate_routed_pool_block(counts: cute.Tensor,
                              block_m: cutlass.Constexpr):
     """Reference GCMoEScheduler::create_task from per-lane count registers."""
     expert = Uint32(0)
-    m_block = Uint32(0)
+    expert_blocks = Uint32(0)
     valid_m = Uint32(0)
     block_offset = Uint32(0)
     for wave in cutlass.range_constexpr((local_experts + 31) // 32):
@@ -167,10 +171,10 @@ def locate_routed_pool_block(counts: cute.Tensor,
             local_valid = min(Uint32(block_m),
                               received - local_m * Uint32(block_m))
             expert = cute.arch.shuffle_sync(expert_idx, owner_lane)
-            m_block = cute.arch.shuffle_sync(local_m, owner_lane)
+            expert_blocks = cute.arch.shuffle_sync(blocks, owner_lane)
             valid_m = cute.arch.shuffle_sync(local_valid, owner_lane)
         block_offset += cute.arch.shuffle_sync(inclusive, 31)
-    return expert, m_block, valid_m
+    return expert, expert_blocks, valid_m
 
 
 @cute.jit
@@ -248,6 +252,8 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
     # GCMoEScheduler. The count cache survives routed L1/L2 task
     # claims, without an E-dependent shared prefix allocation.
     recv_counts = cute.make_tensor(recv_ptr, cute.make_layout((2 * local_experts,)))
+    lane_active = Uint32(0)
+    lane_has_single_tile = False
     for wave in cutlass.range_constexpr(
             (local_experts + 31) // 32):
         local_expert = Uint32(wave * 32 + lane)
@@ -255,6 +261,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         if local_expert < Uint32(local_experts):
             count = Uint32(recv_counts[local_expert * 2])
         expert_counts[wave] = count
+        lane_active += Uint32(count != Uint32(0))
+        lane_has_single_tile = lane_has_single_tile | (
+            (count > Uint32(0)) & (count <= Uint32(block_m)))
     cute.arch.sync_warp()
     # Match GCMoEScheduler::get_gc_num_l1_warmup_waves and
     # get_next_task for one locality domain: enough L1 work is
@@ -266,6 +275,7 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                        num_clusters - 1) // num_clusters
     interleave_diff = max(l1_clusters - l2_clusters, 0)
     l1_warmup = Uint32(0)
+    interleaved_warmup = Uint32(0)
     if routed_m_blocks > 0:
         interleave_warmup = (l1_clusters +
                              (routed_m_blocks - 1) * interleave_diff +
@@ -274,11 +284,49 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                           num_clusters - 1) // num_clusters
         l1_warmup = min(total_l1_waves,
                         max(Uint32(first_l2_warmup), interleave_warmup))
+        interleaved_warmup = l1_warmup
         # Each input block has its own ring slot, so W1 can run ahead of W2.
         if routed_m_blocks <= Uint32(ring_blocks):
             l1_warmup = total_l1_waves
+    scheduling = routed_m_blocks != Uint32(0)
+    columns_first = False
+    active = cute.arch.warp_redux_sync(lane_active, 'add')
+    # Streaming weights preserves activation locality if compulsory tiles dominate.
+    stream_weights = routed_m_blocks - active < active
+    peak_rows = Uint32(0)
+    if Uint32(2) <= routed_m_blocks and routed_m_blocks <= Uint32(ring_blocks):
+        lane_rows = Uint32(0)
+        for wave in cutlass.range_constexpr((local_experts + 31) // 32):
+            count = expert_counts[wave]
+            if count > lane_rows:
+                lane_rows = count
+        peak_rows = cute.arch.warp_redux_sync(lane_rows, 'max')
+        # Padded block counts are additive; equality identifies a sole active expert.
+        if (peak_rows + Uint32(block_m - 1)) // Uint32(block_m) == routed_m_blocks:
+            if routed_m_blocks >= Uint32(MIN_COLUMN_REUSE_BLOCKS):
+                columns_first = True
+                # Claim every W1 tile before issuing column-major W2 tasks.
+                l1_warmup = routed_m_blocks * Uint32(l1_clusters)
+            else:
+                stream_weights = True
+        elif (peak_rows <= Uint32(MAX_SHALLOW_EXPERT_BLOCKS * block_m) and
+              cute.arch.vote_ballot_sync(lane_has_single_tile) != Uint32(0)):
+            # Reserve issue waves for excess W1 work only when weights can be reused.
+            excess_waves = ((routed_m_blocks * Uint32(interleave_diff) +
+                             Uint32(num_clusters - 1)) // Uint32(num_clusters))
+            available_waves = Uint32(0) if stream_weights else l1_warmup - interleaved_warmup
+            reserved_waves = min(available_waves, excess_waves)
+            l1_warmup -= reserved_waves
+            stream_weights = stream_weights | (reserved_waves == Uint32(0))
+        elif peak_rows >= Uint32(2 * block_m):
+            l1_warmup = interleaved_warmup
+    # W1 and W2 queue claims often refer to the same local pool block.
+    # Its expert and valid row count are fixed for this dispatch epoch.
+    cached_block = Uint32(0xffffffff)
+    local_expert = Uint32(0)
+    expert_blocks = Uint32(0)
+    valid_m = Uint32(0)
     l1_done = Uint32(0xffffffff)
-    scheduling = True
     while scheduling:
         wait_task_slot(empty, iteration)
         fetching = True
@@ -291,13 +339,16 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                 else:
                     pool_block = task_idx // l1_clusters
                     n_cluster = task_idx % l1_clusters
-                    local_expert, m_block, valid_m = \
-                        locate_routed_pool_block(
-                            expert_counts, pool_block, Uint32(lane),
-                            local_experts, block_m)
+                    if pool_block != cached_block:
+                        local_expert, expert_blocks, valid_m = \
+                            locate_routed_pool_block(
+                                expert_counts, pool_block, Uint32(lane),
+                                local_experts, block_m)
+                        cached_block = pool_block
                     publish_iteration(task, full, iteration, Int32(lane),
                                       Uint32(GCBlockPhase.Linear1), local_expert,
-                                      m_block, n_cluster, pool_block, valid_m,
+                                      Uint32(1) if stream_weights else expert_blocks,
+                                      n_cluster, pool_block, valid_m,
                                       Uint32(2 * intermediate), Uint32(hidden))
                     iteration = Uint32(iteration + Uint32(1))
                     fetching = False
@@ -311,16 +362,22 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                         l1_warmup = Uint32(1)
                     pool_block = task_idx // l2_clusters
                     n_cluster = task_idx % l2_clusters
-                    local_expert, m_block, valid_m = \
-                        locate_routed_pool_block(
-                            expert_counts, pool_block, Uint32(lane),
-                            local_experts, block_m)
+                    if columns_first:
+                        pool_block = task_idx % routed_m_blocks
+                        n_cluster = task_idx // routed_m_blocks
+                    if pool_block != cached_block:
+                        local_expert, expert_blocks, valid_m = \
+                            locate_routed_pool_block(
+                                expert_counts, pool_block, Uint32(lane),
+                                local_experts, block_m)
+                        cached_block = pool_block
                     required_l1 = (pool_block + 1) * l1_clusters
                     while ld_volatile_u32(l1_count_ptr) < required_l1:
                         pass
                     publish_iteration(task, full, iteration, Int32(lane),
                                       Uint32(GCBlockPhase.Linear2), local_expert,
-                                      m_block, n_cluster, pool_block, valid_m,
+                                      Uint32(1) if stream_weights else expert_blocks,
+                                      n_cluster, pool_block, valid_m,
                                       Uint32(hidden), Uint32(intermediate))
                     iteration = Uint32(iteration + Uint32(1))
                     fetching = False

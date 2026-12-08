@@ -122,7 +122,8 @@ def validate_call(y, l1_weights, l2_weights, sym_buffer,
                               not stats.is_contiguous()):
         raise ValueError('stats must be contiguous CUDA int32 [local_experts]')
     routed_m, shared_m = get_block_m_for_gc_moe_nvfp4(
-        ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank, tokens, sym_buffer.num_topk)
+        ranks, sym_buffer.num_experts, sym_buffer.num_max_tokens_per_rank, tokens, sym_buffer.num_topk,
+        sym_buffer.mma_type, intermediate_hidden=i, num_shared_experts=s)
     return ValidatedCall(tokens, routed_m, shared_m, h, i, e, s, shared_recipe[2], clamp, alpha,
                          activation == 'swiglu_oai', bool(fast_math))
 

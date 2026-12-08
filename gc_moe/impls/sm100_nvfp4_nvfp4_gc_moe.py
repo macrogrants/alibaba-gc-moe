@@ -59,6 +59,8 @@ from ..layout.nvfp4_gc_moe import (
 from ..layout.sym_buffer import mapped_peer_base
 from ..mma.sm100 import issue_nvfp4_stage
 from ..ptx.ld_st import (
+    EVICT_FIRST,
+    EVICT_LAST,
     atom_add_u64,
     atom_shared_add_u32,
     bulk_zero_shared,
@@ -422,6 +424,7 @@ class NVFP4GCMoERoleKernel:
                  *, role_config, combine_geometry: tuple[int, int, int] | None = None,
                  routed_input_row: bool = False,
                  shared_only: bool = False,
+                 reuse_routed_weights: bool = False,
                  dispatch_launch_order: bool = False,
                  tiled_w1: bool = False, tiled_w2: bool = False,
                  paired_sf_w1: bool = False, paired_sf_w2: bool = False):
@@ -460,6 +463,7 @@ class NVFP4GCMoERoleKernel:
         if shared_only and (role != 2 or shared_experts != 1 or role_config.block_k != 128):
             raise ValueError('invalid dense shared compute configuration')
         self.shared_only = shared_only
+        self.reuse_routed_weights = reuse_routed_weights
         self.dispatch_launch_order = dispatch_launch_order
         self.shared_experts = 0 if role == 2 and not shared_only else shared_experts
         self.capacity = capacity
@@ -666,16 +670,16 @@ class NVFP4GCMoERoleKernel:
         # generation clears it at entry.
         gen = Uint32(ready_epoch - Uint64(1)) & Uint32(1)
         recv_ptr = recv_ptr + gen * Uint32(self.local_experts * 2)
-        # Role1 acquired every expert sum, including zero-count experts,
-        # before publishing this summary. Normal graph completion dependencies
-        # also retire every role2 ring access before this footer executes.
+        # Role 1 acquired every source's publication before exposing the
+        # pool-block count, including sources with no rows. Graph completion
+        # also retires every role 2 ring access before this footer executes.
         pool_blocks = signals[SIGNAL_OFFSETS['routed_pool_blocks'] // 4]
         # All CTAs use the immutable role1 epoch, so block0 may flip parity
         # without a grid-wide cache-completion barrier. The next dispatch
         # clears this bank only after the entire local finalize grid ends.
-        # That clear precedes count publication; all-rank sum acquires in
+        # That clear precedes count publication; all-source arrival acquires in
         # the intervening call order it before any peer can publish into
-        # the same bank again. Zero-count experts must join too.
+        # the same bank again. Each source signals arrival even with no rows.
         if block == Uint32(0) and tid == Uint32(0):
             red_gpu_add_u32(
                 signals.iterator + SIGNAL_OFFSETS['recv_parity'] // 4,
@@ -726,7 +730,7 @@ class NVFP4GCMoERoleKernel:
         # The former tail NVLink barrier (tag 2) is gone: the receive
         # signals are dual-buffered by recv_parity, so peers' next publish
         # targets the alternate generation and ordering is carried by the
-        # all-expert sum acquires in the intervening call. Selected-peer
+        # source arrival acquires in the intervening call. Selected-peer
         # ready acquires protect each source's single-buffer inputs/indices.
 
     @cute.jit
@@ -875,6 +879,25 @@ class NVFP4GCMoERoleKernel:
                 token_chunk += Uint32(self.finalize_sms * COMBINE_WARPS)
 
 
+    @cute.jit
+    def _publish_expert_count(self, peer_ptrs: cute.Tensor, rank_idx: Uint32,
+                              gen: Uint32, expert_idx: Uint32, count: Uint64):
+        dst_rank = expert_idx // Uint32(self.local_experts)
+        dst_local = expert_idx % Uint32(self.local_experts)
+        dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
+        remote_count = cute.make_ptr(
+            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
+            Uint64(gen * Uint32(self.num_ranks * self.local_experts * 8)) +
+            Uint64((rank_idx * Uint32(self.local_experts) + dst_local) *
+                   Uint32(8)), cute.AddressSpace.gmem,
+            assumed_align=8)
+        st_global_u64(remote_count, count)
+        remote_sum = cute.make_ptr(
+            Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
+            Uint64((gen * Uint32(self.local_experts) + dst_local) * Uint32(8)),
+            cute.AddressSpace.gmem, assumed_align=8)
+        red_relaxed_sys_add_u64(remote_sum, count)
+
     @cute.kernel
     def kernel(self, signals: cute.Tensor, peer_ptrs: cute.Tensor,
                rank_idx: Uint32, num_tokens: Uint32,
@@ -958,6 +981,7 @@ class NVFP4GCMoERoleKernel:
             route_stride = self.dispatch_sms * self.dispatch_warps * tokens_per_warp
             # CTA 0 owns every route in the first input stripe, including empty input.
             single_cta_routes = num_tokens <= Uint32(self.dispatch_warps * tokens_per_warp)
+            publish_expert = Uint32(self.num_ranks * self.local_experts)
             if not single_cta_routes:
                 for route_iter in cutlass.range(
                         route_base, num_tokens, route_stride, unroll_full=True):
@@ -975,10 +999,11 @@ class NVFP4GCMoERoleKernel:
                         Uint32(tid), Uint32(self.num_ranks * self.local_experts),
                         self.dispatch_warps * 32, unroll_full=True):
                     expert_idx = Uint32(expert_iter)
-                    old_send = atom_add_u64(
-                        send_ptr + expert_idx * Uint32(2),
-                        (Uint64(1) << 32) | Uint64(expert_token_count[expert_idx]))
-                    expert_token_count[expert_idx] = Uint32(old_send)
+                    count = expert_token_count[expert_idx]
+                    if count != Uint32(0):
+                        # Reserve a disjoint source-index range for this CTA.
+                        offset = atom_add_u64(send_ptr + expert_idx * Uint32(2), Uint64(count))
+                        expert_token_count[expert_idx] = Uint32(offset)
                 cute.arch.sync_threads()
             route_base = Uint32((block * self.dispatch_warps + physical_warp) *
                                 tokens_per_warp)
@@ -994,6 +1019,8 @@ class NVFP4GCMoERoleKernel:
                         dst_local = Uint32(expert) % Uint32(self.local_experts)
                         slot = atom_shared_add_u32(
                             expert_token_count + Uint32(expert), Uint32(1))
+                        if single_cta_routes and slot == Uint32(0):
+                            publish_expert = Uint32(expert)
                         dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
                         dst_index = cute.make_ptr(
                             Uint32, dst_base + Uint64(SIGNAL_OFFSETS['size']) +
@@ -1009,85 +1036,55 @@ class NVFP4GCMoERoleKernel:
             else:
                 grid_sync(signals, Uint32(block), Uint32(tid), self.dispatch_sms, 0)
             if block == 0:
-                for expert_iter in cutlass.range(
-                        Uint32(tid), Uint32(self.num_ranks * self.local_experts),
-                        self.dispatch_warps * 32, unroll_full=True):
-                    expert_idx = Uint32(expert_iter)
-                    dst_rank = expert_idx // Uint32(self.local_experts)
-                    dst_local = expert_idx % Uint32(self.local_experts)
-                    dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
-                    status = Uint64(0)
-                    if single_cta_routes:
-                        status = (Uint64(self.dispatch_sms) << 32) | Uint64(expert_token_count[expert_idx])
-                    else:
-                        status = ld_global_u64(send_ptr + expert_idx * Uint32(2))
-                    remote_count = cute.make_ptr(
-                        Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count']) +
-                        Uint64(gen * Uint32(self.num_ranks * self.local_experts * 8)) +
-                        Uint64((rank_idx * Uint32(self.local_experts) + dst_local) *
-                               Uint32(8)), cute.AddressSpace.gmem,
-                        assumed_align=8)
-                    # Value-driven skip: a zero-token expert slot already reads
-                    # zero through the retired-generation clear at this role's
-                    # entry (the next-but-one replay publishes into this bank),
-                    # so only nonzero counts need a remote plain store.  The
-                    # join fence and the relaxed reductions below are unchanged.
-                    if (status & Uint64(0xffffffff)) != Uint64(0):
-                        st_global_u64(remote_count, status & Uint64(0xffffffff))
-                # The preceding CTA or grid barrier orders all route writes.
-                # Join the peer count stores before publishing completion.
+                if single_cta_routes:
+                    # The lane that reserved slot zero owns the final count.
+                    if publish_expert < Uint32(self.num_ranks * self.local_experts):
+                        self._publish_expert_count(peer_ptrs, rank_idx, gen, publish_expert,
+                                                   Uint64(expert_token_count[publish_expert]))
+                else:
+                    for expert_iter in cutlass.range(
+                            Uint32(tid), Uint32(self.num_ranks * self.local_experts),
+                            self.dispatch_warps * 32, unroll_full=True):
+                        expert_idx = Uint32(expert_iter)
+                        count = ld_global_u64(send_ptr + expert_idx * Uint32(2)) & Uint64(0xffffffff)
+                        if count != Uint64(0):
+                            self._publish_expert_count(peer_ptrs, rank_idx, gen, expert_idx, count)
+
+                # Join the source's index, per-source count and sum writes before
+                # publishing one arrival per owner, including owners with no rows.
                 cute.arch.sync_threads()
                 fence_acq_rel_sys()
-                for expert_iter in cutlass.range(
-                        Uint32(tid), Uint32(self.num_ranks * self.local_experts),
-                        self.dispatch_warps * 32, unroll_full=True):
-                    expert_idx = Uint32(expert_iter)
-                    dst_rank = expert_idx // Uint32(self.local_experts)
-                    dst_local = expert_idx % Uint32(self.local_experts)
-                    dst_base = mapped_peer_base(peer_ptrs, dst_rank, self.num_ranks)
-                    status = Uint64(0)
-                    if single_cta_routes:
-                        status = (Uint64(self.dispatch_sms) << 32) | Uint64(expert_token_count[expert_idx])
-                    else:
-                        status = ld_global_u64(send_ptr + expert_idx * Uint32(2))
-                    remote_sum = cute.make_ptr(
+                if tid < Uint32(self.num_ranks):
+                    dst_base = mapped_peer_base(peer_ptrs, Uint32(tid), self.num_ranks)
+                    arrival = cute.make_ptr(
                         Uint64, dst_base + Uint64(SIGNAL_OFFSETS['expert_recv_count_sum']) +
-                        Uint64(gen * Uint32(self.local_experts * 8)) +
-                        Uint64(dst_local * Uint32(8)),
+                        Uint64(gen * Uint32(self.local_experts * 8)),
                         cute.AddressSpace.gmem, assumed_align=8)
-                    red_relaxed_sys_add_u64(remote_sum, status)
+                    red_relaxed_sys_add_u64(arrival, Uint64(1) << 32)
+            # One thread per CTA imports every source's index and count writes.
+            # The CTA barrier carries that acquire to the warps that read them.
+            if tid == Uint32(0):
+                wait_start = read_clock64()
+                observed = ld_acquire_sys_u64(recv_ptr)
+                while Uint32(observed >> 32) != Uint32(self.num_ranks):
+                    if Uint64(read_clock64() - wait_start) >= Uint64(self.recv_timeout_cycles):
+                        if block == Uint32(0):
+                            cute.printf('GC routing arrival timeout rank={} bank={} arrived={}',
+                                        rank_idx, gen, Uint32(observed >> 32))
+                        device_trap()
+                    observed = ld_acquire_sys_u64(recv_ptr)
             cute.arch.sync_threads()
-            # Each per-expert acquire below imports every rank's route/count
-            # stores, replacing the dispatch rank barrier. Include zero-token
-            # experts: this join orders prior combine reads before new FC2
-            # stores, and generation N's clear before N+2 can publish.
-            # GCMoEScheduler::fetch_expert_recv_count: each lane caches
-            # expert wave*32+lane, including zero for padded lanes.
             expert_counts = cute.make_rmem_tensor(
                 ((self.local_experts + 31) // 32,), Uint32)
-            for wave in cutlass.range_constexpr(
-                    (self.local_experts + 31) // 32):
+            lane_rows = Uint32(0)
+            for wave in cutlass.range_constexpr((self.local_experts + 31) // 32):
                 expert_idx = Uint32(wave * 32) + lane
-                observed = Uint64(0)
+                count = Uint32(0)
                 if expert_idx < Uint32(self.local_experts):
-                    wait_start = read_clock64()
-                    while Uint32(observed >> 32) != Uint32(
-                            self.dispatch_sms * self.num_ranks):
-                        # Pure acquire polling: the load that observes the
-                        # terminal value is itself the exit acquire (same
-                        # synchronizes-with edge as the former re-read), so
-                        # no second read is needed on loop exit.
-                        observed = ld_acquire_sys_u64(
-                            recv_ptr + expert_idx * Uint32(2))
-                        if Uint64(read_clock64() - wait_start) >= Uint64(self.recv_timeout_cycles):
-                            if block == Uint32(0):
-                                cute.printf(
-                                    'GC recv-count timeout role=1 rank={} expert={} gen={} observed_hi={} expected={}',
-                                    rank_idx, expert_idx, gen, Uint32(observed >> 32),
-                                    self.dispatch_sms * self.num_ranks)
-                            device_trap()
-                expert_counts[wave] = Uint32(observed)
-            cute.arch.sync_warp()
+                    count = Uint32(ld_global_u64(recv_ptr + expert_idx * Uint32(2)))
+                expert_counts[wave] = count
+                lane_rows += count
+            received_rows = cute.arch.warp_redux_sync(lane_rows, 'add')
 
             if block == Uint32(0) and physical_warp == Uint32(0):
                 own_pool_blocks = Uint32(0)
@@ -1098,8 +1095,6 @@ class NVFP4GCMoERoleKernel:
                 total_pool_blocks = cute.arch.warp_redux_sync(own_pool_blocks, 'add')
                 if lane == Uint32(0):
                     signals[SIGNAL_OFFSETS['routed_pool_blocks'] // 4] = total_pool_blocks
-                    # The preceding warp sync joins each expert's system
-                    # acquire before this local scheduler publication.
                     st_release_gpu_u64(
                         signals.iterator + SIGNAL_OFFSETS['routed_count_ready'] // 4,
                         (Uint64(parity + Uint32(1)) << 32) | Uint64(total_pool_blocks))
@@ -1114,12 +1109,14 @@ class NVFP4GCMoERoleKernel:
             pool_block_offset = Uint32(0)
             pull_phase = Uint32(0)
             rank_waves = (self.num_ranks + 31) // 32
-            current_expert, expert_start, expert_end, pool_block_offset = \
-                advance_expert(
-                    expert_counts, token_idx, current_expert, expert_start,
-                    expert_end, pool_block_offset, lane, self.local_experts,
-                    self.block_m)
-            while current_expert < Int32(self.local_experts):
+            # The owner counts can be zero even when this rank sends tokens.
+            # Stop before searching the expert table for a nonexistent row.
+            while token_idx < received_rows:
+                current_expert, expert_start, expert_end, pool_block_offset = \
+                    advance_expert(
+                        expert_counts, token_idx, current_expert, expert_start,
+                        expert_end, pool_block_offset, lane, self.local_experts,
+                        self.block_m)
                 received = expert_end - expert_start
                 pull_token = token_idx - expert_start
                 pool_block = pool_block_offset + pull_token // self.block_m
@@ -1278,11 +1275,6 @@ class NVFP4GCMoERoleKernel:
                         Uint32(full_increment))
                 cute.arch.sync_warp()
                 token_idx += Uint32(self.dispatch_sms * self.dispatch_warps)
-                current_expert, expert_start, expert_end, pool_block_offset = \
-                    advance_expert(
-                        expert_counts, token_idx, current_expert, expert_start,
-                        expert_end, pool_block_offset, lane, self.local_experts,
-                        self.block_m)
         elif cutlass.const_expr(self.role == 2):
             if physical_warp == 0:
                 # Each descriptor has its own aligned by-value kernel
@@ -1509,6 +1501,11 @@ class NVFP4GCMoERoleKernel:
                         local_expert = Uint32(task_words[task_stage * 8 + 1])
                         is_shared = Uint32(1 if self.shared_only else 0)
                         stage_cache = w2_hint if task_phase == Uint32(GCBlockPhase.SharedLinear2) else w1_hint
+                        if cutlass.const_expr(self.reuse_routed_weights):
+                            # A reuse span of one keeps the streaming weight policy.
+                            reuse_blocks = Uint32(task_words[task_stage * 8 + 2])
+                            if w1_hint == Uint64(EVICT_FIRST) and reuse_blocks > Uint32(1):
+                                stage_cache = Uint64(EVICT_LAST)
                         block_idx = pool_block % Uint32(self.ring_blocks)
                         if cutlass.const_expr(self.shared_experts > 0):
                             if is_shared != Uint32(0):

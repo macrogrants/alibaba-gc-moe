@@ -75,4 +75,4 @@ def __dir__():
     return sorted(set(globals()) | _EXPORTS.keys() | {name[1:] for name in _BACKENDS})
 
 
-__version__ = '0.10.0'
+__version__ = '0.10.1'

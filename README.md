@@ -155,7 +155,7 @@ allocation, weight transform and execution interfaces.
 | `validate_eco_meta` | Validate packed ECO routing tables and their workspace geometry. |
 | `NVFP4GCSymmBuffer` | Own NVFP4 input views, activation scales, peer addresses and workspace storage. |
 | `nvfp4_nvfp4_gc_moe` | Write routed NVFP4 expert output, optionally including FP8 shared experts, into `y`. |
-| `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)` for the local token count. Producers writing `shared_l1_acts_sf` directly use `shared_m` for the within-tile row permutation. |
+| `get_block_m_for_gc_moe_nvfp4` | Return `(routed_m, shared_m)`. Pass the workspace geometry for the launch’s routed tile. The five-argument form returns the legacy routed estimate and the same `shared_m` for staging `shared_l1_acts_sf`. |
 | `get_symm_buffer_for_gc_moe_nvfp4` | Allocate and rendezvous the NVFP4 input and workspace buffers. |
 | `transform_weights_for_gc_moe_nvfp4` | Prepare routed NVFP4 weight triplets or shared FP8 weight pairs for the operator. |
 | `GCK3SymmBuffer` | Own K3 input views, peer addresses and workspace storage. |
@@ -304,7 +304,7 @@ gc_moe.fp8_fp4_gc_moe(
 | `GC_MOE_USE_LOCAL_VERSION` | `1` | Include a local revision in the wheel version; use `0` for the public version. |
 | `GC_MOE_WHEEL_CUDA_VERSION` | Unset | Append a user-provided CUDA label to the local wheel version. |
 | `GC_MOE_PTXAS` | `/usr/local/cuda/bin/ptxas` | Select the assembler used by the JIT. |
-| `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 derives the request from the rank count and visible SMs. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
+| `GC_MOE_DISPATCH_SMS` | FP8/FP4 and K3 request `8` for ≤8 ranks and `16` otherwise. NVFP4 requests two SMs per rank when `2 * intermediate_hidden < hidden`, otherwise one per rank. The default request is capped at one eighth of the visible SMs and floored at the driver’s minimum partition size. | Override the SM100 dispatch SM request. The driver determines the aligned dispatch/compute partition. |
 | `GC_MOE_PRIMARY_CTX` | `0` | Run the role kernels in the primary context instead of Green contexts; the SM split then fixes grid sizes only. |
 | `GC_MOE_BALANCED_WORKQUEUES` | `1` | Request balanced Green workqueues when supported by the driver. |
 | `GC_MOE_NVLINK_BARRIER_TIMEOUT_SECS` | `3600` | Set a positive timeout for SM100 receive counts and K3 peer readiness, in seconds at a nominal 2 GHz SM clock. |

@@ -478,7 +478,8 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
                  shared_l1_weights, shared_l2_weights, stats,
                  nvlink_timeout_secs: int,
                  role_resources: tuple,
-                 combine_resources: tuple, compiler_target: str) -> tuple:
+                 combine_resources: tuple, compiler_target: str,
+                 reuse_routed_weights: bool) -> tuple:
     status, cuda_context = cu.cuCtxGetCurrent()
     if status != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cannot query CUDA context: {status}")
@@ -497,7 +498,7 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
             config.oai, config.fast_math, sym_buffer.num_topk,
             nvlink_timeout_secs,
             stats is not None,
-            role_resources, combine_resources,
+            role_resources, combine_resources, reuse_routed_weights,
             layout.nbytes, layout.ring_tokens, layout.sf_ring_tokens, layout.input_row_bytes,
             _tensor_metadata(y),
             _tensor_metadata(stats) if stats is not None else None,
@@ -576,7 +577,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
     if config.shared_experts != sym_buffer.num_shared_experts:
         raise ValueError('configuration and symmetric-buffer shared experts disagree')
     if context is None:
-        context = get_context(num_ranks=sym_buffer.group.size())
+        context = get_context(num_ranks=sym_buffer.group.size(),
+                              projection_shape=(config.hidden, config.intermediate))
     device = sym_buffer.buffer.device
     weight_pairs = (l1_weights, l2_weights)
     if shared_l1_weights is not None:
@@ -627,11 +629,17 @@ def prepare_role_binaries(config, y: torch.Tensor,
     combine_chunks, combine_chunk_bytes, _ = combine_geometry
     combine_resources = (combine_reusable_bytes, combine_chunks,
                          combine_chunk_bytes)
+    # The loader chooses eviction priority from the tile it is about to use.
+    # Preserve an explicit policy for the entire launch.
+    policy_override = os.getenv('GC_MOE_NVFP4_L2_POLICY')
+    reuse_routed_weights = not policy_override
+    hints = get_l2_policies(config.tokens, sym_buffer.num_topk, config.local_experts,
+                            config.block_m, shared_m, split_shared, override=policy_override)
     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
                        shared_l1_weights, shared_l2_weights, stats,
                        nvlink_timeout_secs,
                        role_resources, combine_resources,
-                       compiler_target)
+                       compiler_target, reuse_routed_weights)
     prepared = sym_buffer._prepared.get(key)
     if prepared is None:
         with COMPILE_LOCK:
@@ -675,6 +683,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         combine_geometry=combine_geometry if role == 3 else None,
                         routed_input_row=layout.routed_input_row,
                         shared_only=role == 4,
+                        reuse_routed_weights=role == 2 and reuse_routed_weights,
                         dispatch_launch_order=uses_dispatch_launch_order(
                             context.primary_ctx_roles, role, on_dispatch))
                     role_kernels.append(role_kernel)
@@ -735,8 +744,6 @@ def prepare_role_binaries(config, y: torch.Tensor,
                     raise RuntimeError('compiler identity changed while preparing role binaries')
                 sym_buffer._prepared[key] = prepared
     signal_arg = ctypes.c_void_p(sym_buffer.buffer.data_ptr())
-    hints = get_l2_policies(config.tokens, sym_buffer.num_topk, config.local_experts,
-                            config.block_m, shared_m, split_shared)
     peer_arg = _sym_buffer_value(sym_buffer, l1_weights[2], l2_weights[2],
                                  l1_weights[1], l2_weights[1], hints)
     rank_arg = ctypes.c_uint32(sym_buffer.rank_idx)
@@ -768,7 +775,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
 
 def launch_gc_moe_nvfp4(config, y, l1_weights, l2_weights, sym_buffer,
                   shared_l1_weights, shared_l2_weights, stats) -> None:
-    context = get_context(num_ranks=sym_buffer.group.size())
+    context = get_context(num_ranks=sym_buffer.group.size(),
+                          projection_shape=(config.hidden, config.intermediate))
     binaries, arguments = prepare_role_binaries(
         config, y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights, stats, context)

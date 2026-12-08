@@ -1,4 +1,4 @@
-"""Eight-rank MiniMax M3.1 Flash NVFP4 routed readiness regression.
+"""Eight-rank GLM-5.2 NVFP4 routed readiness regression.
 
 Run with torchrun --standalone --nproc-per-node=8 tests/sm100/test_nvfp4_gc_moe_readiness.py.
 Use --mode eager for the control or --steps 1 for the first changed-input replay.
@@ -86,7 +86,8 @@ def _run(args, shared, model, device, host, buf, log):
     routed, shared_w = _weights(model, shared, quant, device, args.seed, rank)
     variants = [_variant(model, shared, quant, device, args.num_tokens, args.seed, rank, i) for i in range(2)]
     routed_m, shared_m = gc_moe.get_block_m_for_gc_moe_nvfp4(
-        RANKS, model.num_experts, buf.num_max_tokens_per_rank, args.num_tokens, model.num_topk)
+        RANKS, buf.num_experts, buf.num_max_tokens_per_rank, args.num_tokens, buf.num_topk,
+        intermediate_hidden=buf.intermediate_hidden, num_shared_experts=buf.num_shared_experts)
     # Derive the oracle from the staged IDs, independently of the kernel signals.
     counts = torch.stack([torch.bincount(routed_input['topk_idx'].flatten(), minlength=model.num_experts)
                           for routed_input, _ in variants])
@@ -124,7 +125,7 @@ def _run(args, shared, model, device, host, buf, log):
     def launch():
         gc_moe.nvfp4_nvfp4_gc_moe(output, *routed, buf, *shared_w, activation=model.activation,
                                   activation_alpha=model.activation_alpha, activation_clamp=model.activation_clamp,
-                                  shared_recipe=(1, 1, model.shared_weight_gran_k))
+                                  shared_recipe=(1, 128, 128) if shared else (1, 1, 32))
 
     def execute(case, graph=None):
         log_event('execute_begin', **case)
@@ -203,7 +204,7 @@ def _run(args, shared, model, device, host, buf, log):
               expected_epoch=epoch, actual_epoch=actual, published_epoch=published,
               blocks=blocks, pool_blocks=pool_blocks, expected_blocks=expected_blocks[i], max_abs=current)
 
-    summary = dict(model='minimax-m3.1-flash', shared_experts=int(shared), mode=args.mode, world_size=RANKS,
+    summary = dict(model='glm5.2', shared_experts=int(shared), mode=args.mode, world_size=RANKS,
                    tokens_per_rank=args.num_tokens, steps_completed=args.steps, launches_checked=args.steps + 1,
                    rollover_launches_checked=1 - start, routed_blocks_ab=total_blocks, passed=True)
     log_event('summary', **summary)
@@ -212,7 +213,7 @@ def _run(args, shared, model, device, host, buf, log):
 
 
 def main(shared=False):
-    parser = argparse.ArgumentParser(description='Eight-rank MiniMax M3.1 Flash NVFP4 GC MoE readiness test')
+    parser = argparse.ArgumentParser(description='Eight-rank GLM-5.2 NVFP4 GC MoE readiness test')
     parser.add_argument('--num-processes', type=int, choices=(RANKS,), default=RANKS)
     parser.add_argument('--num-tokens', type=int, default=64)
     parser.add_argument('--steps', type=int, default=200, help='Readiness launches after the initial A launch')
@@ -230,7 +231,7 @@ def main(shared=False):
     host = dist.new_group(backend='gloo', timeout=timedelta(minutes=5))
     buf = log = None
     try:
-        model = argparse.Namespace(**nvfp4.MINIMAX_M31_FLASH)
+        model = argparse.Namespace(**nvfp4.GLM52)
         buf = gc_moe.get_symm_buffer_for_gc_moe_nvfp4(dist.group.WORLD, model.num_experts, CAPACITY,
                       model.num_topk, model.hidden, model.intermediate_hidden, int(shared), activation=model.activation)
         if args.output_dir:

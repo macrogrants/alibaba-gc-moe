@@ -49,7 +49,7 @@ DSV4.1-Flash on eight NVIDIA L20Z (H100) GPUs.
 #### B300 / L20D
 
 On eight NVIDIA L20D (B300) GPUs, the FP8/FP4 results cover GLM5.2 and DSV4.1-Flash.
-The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
+The NVFP4 results cover GLM-5.2.
 
 ##### Routed experts (non-SE)
 
@@ -58,8 +58,6 @@ The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
 ![DSV4.1-Flash non-SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](sm103/b300_dsv41_flash_gc_moe.png)
 
 [Full B300 non-SE accuracy and performance data](sm103/b300_gc_moe.md).
-
-![MiniMax M3.1 Flash NVFP4 non-SE: GC MoE versus DeepGEMM Mega MoE and FlashInfer MegaMoE on eight B300 GPUs](sm103/b300_m31_flash_nvfp4_gc_moe.png)
 
 ![GLM-5.2 NVFP4 non-SE: GC MoE versus DeepGEMM Mega MoE and FlashInfer MegaMoE on eight B300 GPUs](sm103/b300_glm52_nvfp4_gc_moe.png)
 
@@ -72,8 +70,6 @@ The NVFP4 results cover MiniMax M3.1 Flash and GLM-5.2.
 ![DSV4.1-Flash fused SE: GC MoE versus Mega MoE latency and speedup on eight B300 GPUs](sm103/b300_dsv41_flash_gc_moe_se.png)
 
 [Full B300 SE accuracy and performance data](sm103/b300_gc_moe_se.md).
-
-![MiniMax M3.1 Flash NVFP4 fused SE: GC MoE versus DeepGEMM Mega MoE on eight B300 GPUs](sm103/b300_m31_flash_nvfp4_gc_moe_se.png)
 
 ![GLM-5.2 NVFP4 fused SE: GC MoE versus DeepGEMM Mega MoE on eight B300 GPUs](sm103/b300_glm52_nvfp4_gc_moe_se.png)
 
@@ -205,7 +201,7 @@ corresponding environment documented in the [K3 test](../tests/sm100/test_gc_moe
 bash scripts/run_k3.sh 8 both
 ```
 
-Use the NVFP4 wrappers for the MiniMax M3.1 Flash and GLM-5.2 presets.
+Use the NVFP4 wrappers for the GLM-5.2 preset.
 The routed wrapper includes FlashInfer MegaMoE by default. Pass `--mega-only`
 to compare GC MoE with DeepGEMM Mega MoE.
 

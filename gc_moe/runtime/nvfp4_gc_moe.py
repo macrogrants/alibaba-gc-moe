@@ -84,7 +84,7 @@ class _GreenResources:
         self._WORKQUEUE_CONFIG = cu.CUdevResourceType.CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG
         self._GREEN_CTX_BALANCED = cu.CUdevWorkqueueConfigScope.CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
 
-    def get_sm_split(self, device, requested_dispatch_sms, num_ranks):
+    def get_sm_split(self, device, requested_dispatch_sms, default_dispatch_sms):
         whole = _ok(cu.cuDeviceGetDevResource(device, self._SM))
         if whole.type != self._SM:
             raise RuntimeError('CUDA returned a non-SM device resource')
@@ -92,9 +92,7 @@ class _GreenResources:
         alignment = max(2, whole.sm.smCoscheduledAlignment)
         minimum = max(2, whole.sm.minSmPartitionSize)
         if requested_dispatch_sms is None:
-            # Request one dispatch SM per rank, capped at one eighth of the
-            # visible SMs and floored at CUDA's minimum partition size.
-            requested_dispatch_sms = min(max(minimum, num_ranks), max(minimum, total // 8))
+            requested_dispatch_sms = min(max(minimum, default_dispatch_sms), max(minimum, total // 8))
         if not (minimum <= requested_dispatch_sms < total):
             raise ValueError('invalid dispatch SM request')
         compute_target = ((total - requested_dispatch_sms) // alignment) * alignment
@@ -313,20 +311,22 @@ class GreenContextPair:
     @_runtime_locked
     def __init__(self, device_index: int | None = None,
                  requested_dispatch_sms: int | None = None, *,
-                 num_ranks: int = 1):
+                 num_ranks: int = 1, default_dispatch_sms: int | None = None,
+                 primary_ctx_roles: bool | None = None):
         if _RUNTIME_STATE != 'open':
             raise RuntimeError(f"kernel runtime is {_RUNTIME_STATE}")
         requested_dispatch_sms = _get_requested_dispatch_sms(
             num_ranks, requested_dispatch_sms)
         torch.cuda.init()
         self.primary_context = _ok(cu.cuCtxGetCurrent())
-        self.primary_ctx_roles = _get_env_int('GC_MOE_PRIMARY_CTX', 0) != 0
+        self.primary_ctx_roles = (primary_ctx_roles if primary_ctx_roles is not None else
+                                  _get_env_int('GC_MOE_PRIMARY_CTX', 0) != 0)
         if device_index is None:
             device_index = torch.cuda.current_device()
         self.device = _ok(cu.cuDeviceGet(device_index))
         green_resources = _green_resources()
         total, compute, communication = green_resources.get_sm_split(
-            self.device, requested_dispatch_sms, num_ranks)
+            self.device, requested_dispatch_sms, num_ranks if default_dispatch_sms is None else default_dispatch_sms)
         workqueue = None
         if not self.primary_ctx_roles and _get_env_int('GC_MOE_BALANCED_WORKQUEUES', 1):
             workqueue = green_resources.get_balanced_workqueue()
@@ -576,7 +576,7 @@ def release_workspace_graphs(address: int) -> None:
 
 class _ThreadContexts:
     def __init__(self):
-        self.contexts: dict[tuple[int, int | None, int], GreenContextPair] = {}
+        self.contexts: dict[tuple[int, int | None, int, bool], GreenContextPair] = {}
 
     def __del__(self):
         # Thread-local destruction runs in the owning thread. Callers must
@@ -591,19 +591,26 @@ class _ThreadContexts:
                 _pin_failed_pair(pair)
 
 
-def get_context(*, num_ranks: int) -> GreenContextPair:
+def get_context(*, num_ranks: int, projection_shape: tuple[int, int] | None = None) -> GreenContextPair:
     requested_dispatch_sms = _get_requested_dispatch_sms(num_ranks)
     current = _ok(cu.cuCtxGetCurrent())
     holder = getattr(_THREAD_LOCAL, 'holder', None)
     if holder is None:
         holder = _THREAD_LOCAL.holder = _ThreadContexts()
     contexts = holder.contexts
-    # Calls in different process groups may need different SM budgets even
-    # on the same CUDA context. Reuse only the same effective SM request.
-    key = (int(current), requested_dispatch_sms, num_ranks if requested_dispatch_sms is None else 0)
+    primary = _get_env_int('GC_MOE_PRIMARY_CTX', 0) != 0
+    default_sms = num_ranks
+    if projection_shape is not None:
+        hidden, intermediate = projection_shape
+        # A narrower gate/up projection has fewer columns of work per routed row.
+        # Use group-wide weight dimensions so uneven token counts keep the same dispatch grid.
+        if 2 * intermediate < hidden:
+            default_sms *= 2
+    key = (int(current), requested_dispatch_sms, default_sms if requested_dispatch_sms is None else 0, primary)
     if key not in contexts or contexts[key]._state == 'closed':
         contexts[key] = GreenContextPair(
-            requested_dispatch_sms=requested_dispatch_sms, num_ranks=num_ranks)
+            requested_dispatch_sms=requested_dispatch_sms, num_ranks=num_ranks,
+            default_dispatch_sms=default_sms, primary_ctx_roles=primary)
     elif contexts[key]._state != 'open':
         raise RuntimeError(f"cached Green context pair is {contexts[key]._state}")
     return contexts[key]

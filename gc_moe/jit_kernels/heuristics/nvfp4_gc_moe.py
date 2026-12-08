@@ -32,29 +32,40 @@ BLOCK_N = 128
 BLOCK_K = 128
 
 
-def _f32(value):
-    return unpack('f', pack('f', value))[0]
-
-
 def get_block_m_for_gc_moe_nvfp4(num_ranks: int, num_experts: int,
                                  num_max_tokens_per_rank: int, num_tokens: int,
-                                 num_topk: int, mma_type: str = 'fp4xfp4') -> tuple[int, int]:
-    """Return (routed_m, shared_m) for the local token count. Stage shared scales using shared_m."""
+                                 num_topk: int, mma_type: str = 'fp4xfp4', *,
+                                 intermediate_hidden: int | None = None,
+                                 num_shared_experts: int = 0) -> tuple[int, int]:
+    """Return (routed_m, shared_m). Pass the workspace geometry for its routed tile.
+
+    Omitting the width uses the original expected-rows-per-expert selector.
+    The shared scale layout depends only on the local token count.
+    """
     if (num_ranks <= 0 or num_experts <= 0 or num_experts % num_ranks or
             num_tokens < 0 or num_tokens > num_max_tokens_per_rank or
             num_topk <= 0 or num_topk > MAX_COMBINE_SLOTS or mma_type != 'fp4xfp4'):
         raise ValueError('invalid GC MoE block query')
-    return (_get_routed_block_m(num_ranks, num_experts, num_tokens, num_topk),
-            _get_shared_block_m(num_tokens))
-
-
-def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_topk: int) -> int:
+    if num_shared_experts not in (0, 1) or (intermediate_hidden is not None and intermediate_hidden <= 0):
+        raise ValueError('invalid GC MoE workspace geometry')
     requested_m = os.getenv('GC_MOE_NVFP4_ROUTED_M')
     if requested_m:
-        tile_m = int(requested_m)
-        if tile_m not in CANDIDATE_BLOCK_M:
+        routed_m = int(requested_m)
+        if routed_m not in CANDIDATE_BLOCK_M:
             raise ValueError('unsupported routed MMA tile')
-        return tile_m
+    elif intermediate_hidden is None:
+        routed_m = _get_legacy_routed_block_m(num_ranks, num_experts, num_tokens, num_topk)
+    else:
+        routed_m = _get_workspace_routed_block_m(num_tokens, num_topk, num_experts // num_ranks,
+                                                 intermediate_hidden, num_shared_experts)
+    return routed_m, _get_shared_block_m(num_tokens)
+
+
+def _f32(value):
+    return unpack('f', pack('f', value))[0]
+
+
+def _get_legacy_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_topk: int) -> int:
     # The C++ selector rounds each arithmetic operation to float32.
     expected = _f32(_f32(_f32(_f32(num_tokens) * _f32(num_ranks))
                                 * _f32(num_topk)) / _f32(num_experts))
@@ -95,6 +106,37 @@ def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_t
     return block_m
 
 
+def _get_workspace_routed_block_m(num_tokens: int, num_topk: int, local_experts: int,
+                                  intermediate_hidden: int, num_shared_experts: int) -> int:
+    if num_tokens <= 2:
+        return 16
+    if num_tokens <= 4:
+        return 32
+    assigned_rows = num_tokens * num_topk
+    if num_tokens <= 8:
+        return 96 if not num_shared_experts and assigned_rows > 2 * local_experts else 64
+
+    # expected_m = tokens * topk / local_experts assumes equal token counts on peers.
+    # Each W1 column cluster covers 2 * BLOCK_N of its 2 * intermediate_hidden columns.
+    # Compare expected_m * column_clusters without rounding fractional expert loads.
+    work_unit = BLOCK_N * local_experts
+    if assigned_rows * intermediate_hidden > 1024 * work_unit:
+        return 128 if num_shared_experts and num_tokens <= 256 else 192
+    if num_tokens <= 32:
+        return 96
+
+    # Bias the estimated expert load by 64 rows when comparing projection widths.
+    projection_work = (assigned_rows + 64 * local_experts) * intermediate_hidden
+    if num_tokens <= 256:
+        if num_shared_experts:
+            # Fused decode shares compute SMs with the dense expert.
+            return 128 if projection_work >= 2560 * work_unit else 96
+        # Few expected rows per expert can hide a large routed-only projection.
+        if num_tokens * intermediate_hidden > 2048 * BLOCK_N:
+            return 128
+    return 128 if projection_work > 2048 * work_unit else 96
+
+
 def _get_shared_block_m(tokens: int) -> int:
     requested_m = os.getenv('GC_MOE_NVFP4_SHARED_M')
     if requested_m:
@@ -125,9 +167,8 @@ def get_shared_compute_plan(tokens: int, shared_m: int, hidden: int, intermediat
 
 
 def get_l2_policies(tokens: int, topk: int, local_experts: int, routed_m: int,
-                    shared_m: int, split_shared: bool) -> tuple[int, int, int, int, int]:
+                    shared_m: int, split_shared: bool, *, override: str | None) -> tuple[int, int, int, int, int]:
     """TMA eviction priorities in routed W/X, shared W1/W2/X order."""
-    override = os.getenv('GC_MOE_NVFP4_L2_POLICY')
     if override:
         choices = {'F': EVICT_FIRST, 'N': EVICT_NORMAL, 'L': EVICT_LAST}
         if len(override) != 4 or any(letter not in choices for letter in override):

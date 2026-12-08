@@ -1,7 +1,7 @@
-"""Eight-rank MiniMax M3.1 Flash NVFP4 fused shared-expert readiness regression.
+"""Eight-rank GLM-5.2 NVFP4 fused shared-expert readiness regression.
 
 Run with torchrun --standalone --nproc-per-node=8 tests/sm100/test_nvfp4_gc_moe_se_readiness.py.
-The shared expert uses MXFP8 activations and K32 weight scales.
+The shared expert uses K32 activation scales and 128x128 weight scales.
 """
 
 if __package__:

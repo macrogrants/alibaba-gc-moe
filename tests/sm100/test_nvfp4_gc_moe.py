@@ -24,22 +24,16 @@ MEGA = 'nvfp4_nvfp4_mega_moe'
 FLASHINFER = 'flashinfer_nvfp4_megamoe'
 
 
-# Defaults for running the Python tests directly, also used by MiniMax readiness.
-MINIMAX_M31_FLASH = dict(hidden=6144, intermediate_hidden=3072, num_experts=128, num_topk=4,
-                         shared_weight_gran_k=32, activation='swiglu_oai', activation_alpha=1.702,
-                         activation_clamp=7.0, routed_scaling_factor=2.0)
+GLM52 = dict(hidden=6144, intermediate_hidden=2048, num_experts=256, num_topk=8,
+             shared_weight_gran_k=128, activation='swiglu', activation_alpha=1.0,
+             activation_clamp=10.0, routed_scaling_factor=1.0)
 
 
 def _model_preset(args):
-    # Match the effective model settings. Shared-weight granularity has no
-    # effect on a routed-only run.
-    glm = dict(hidden=6144, intermediate_hidden=2048, num_experts=256, num_topk=8,
-               shared_weight_gran_k=128, activation='swiglu', activation_alpha=1.0,
-               activation_clamp=10.0, routed_scaling_factor=1.0)
-    for name, preset in (('minimax-m3.1-flash', MINIMAX_M31_FLASH), ('glm5.2', glm)):
-        if all(getattr(args, key) == value for key, value in preset.items()
-               if args.shared or key != 'shared_weight_gran_k'):
-            return name
+    # Shared-weight granularity has no effect on a routed-only run.
+    if all(getattr(args, key) == value for key, value in GLM52.items()
+           if args.shared or key != 'shared_weight_gran_k'):
+        return 'glm5.2'
     return None
 
 
@@ -69,7 +63,7 @@ def make_parser(shared, description):
     parser.add_argument('--relative-l2-threshold', type=float, default=0.045,
                         help='Maximum relative L2 for GC versus DeepGEMM Mega')
     parser.add_argument('--output-json', type=Path)
-    parser.set_defaults(shared=shared, num_shared_experts=int(shared), **MINIMAX_M31_FLASH)
+    parser.set_defaults(shared=shared, num_shared_experts=int(shared), **GLM52)
     return parser
 
 
@@ -94,22 +88,66 @@ def validate_args(args):
 
 
 def test_report_preset_uses_effective_parameters():
-    flash_args = ['--hidden', '6144', '--intermediate-hidden', '3072', '--num-experts', '128',
-                  '--num-topk', '4', '--shared-weight-gran-k', '32', '--activation', 'swiglu_oai',
-                  '--activation-alpha', '1.702', '--activation-clamp', '7', '--routed-scaling-factor', '2']
     for shared in (False, True):
         parse = make_parser(shared, '').parse_args
-        flash = parse(flash_args + ['--num-shared-experts', str(int(shared))])
-        assert parse([]) == flash
-        assert _model_preset(flash) == 'minimax-m3.1-flash'
-        assert _model_preset(parse(['--model-name', 'glm5.2'])) == 'minimax-m3.1-flash'
-        assert _model_preset(parse(['--num-topk', '2', '--model-name', 'custom'])) is None
-        assert _model_preset(parse(['--num-experts', '256'])) is None
-        glm_args = ['--hidden', '6144', '--intermediate-hidden', '2048', '--num-experts', '256',
-                    '--num-topk', '8', '--activation', 'swiglu', '--activation-alpha', '1',
-                    '--activation-clamp', '10', '--routed-scaling-factor', '1']
-        assert _model_preset(parse(glm_args)) == (None if shared else 'glm5.2')
-        assert _model_preset(parse(glm_args + ['--shared-weight-gran-k', '128'])) == 'glm5.2'
+        assert _model_preset(parse([])) == 'glm5.2'
+        assert _model_preset(parse(['--model-name', 'custom'])) == 'glm5.2'
+        assert _model_preset(parse(['--num-topk', '2', '--model-name', 'glm5.2'])) is None
+        assert _model_preset(parse(['--shared-weight-gran-k', '32'])) == (None if shared else 'glm5.2')
+
+
+def test_routed_tile_across_peer_groups(monkeypatch):
+    monkeypatch.delenv('GC_MOE_NVFP4_ROUTED_M', raising=False)
+    query = gc_moe.get_block_m_for_gc_moe_nvfp4
+    tokens = (0, 64, 128, 256, 512, 1024)
+    cases = (
+        (1, 96, 3, (16, 16, 16, 16, 32, 64)),
+        (4, 128, 4, (16, 16, 32, 64, 96, 192)),
+        (8, 128, 4, (16, 32, 64, 96, 192, 96)),
+    )
+    for ranks, experts, topk, expected in cases:
+        assert tuple(query(ranks, experts, 1024, n, topk)[0] for n in tokens) == expected
+
+
+def test_workspace_routed_tile(monkeypatch):
+    monkeypatch.delenv('GC_MOE_NVFP4_ROUTED_M', raising=False)
+    monkeypatch.delenv('GC_MOE_NVFP4_SHARED_M', raising=False)
+    query = gc_moe.get_block_m_for_gc_moe_nvfp4
+
+    def tile(tokens, local_experts=4, width=4096, shared=0, peers=2):
+        return query(peers, peers * local_experts, 1024, tokens, 2,
+                     intermediate_hidden=width, num_shared_experts=shared)[0]
+
+    assert [tile(t) for t in (0, 2, 3, 4, 5, 8, 9)] == [16, 16, 32, 32, 96, 96, 96]
+    assert tile(7, local_experts=8) == 64
+    assert tile(8, local_experts=8) == 64
+    assert tile(8, local_experts=7) == 96
+    assert tile(8, local_experts=8, shared=1) == 64
+    assert tile(64, local_experts=2, width=2048) == 96  # Exactly at both work thresholds.
+    assert tile(65, local_experts=2, width=2048) == 192
+    assert tile(65, local_experts=2, width=2048, shared=1) == 128
+    assert tile(65, local_experts=3, width=2048) == 96
+    assert tile(96, local_experts=5, width=2560) == 96
+    assert tile(97, local_experts=5, width=2560) == 128
+    assert tile(32, local_experts=16, width=4352) == 96
+    assert tile(33, local_experts=16, width=4352) == 128
+    assert tile(64, local_experts=16, width=4096) == 128
+    assert tile(256, shared=1) == 128
+    assert tile(257, shared=1) == 192
+    assert tile(65, peers=8) == tile(65, peers=2)
+    monkeypatch.setenv('GC_MOE_NVFP4_ROUTED_M', '240')
+    assert tile(2, shared=1) == 240
+
+
+def test_workspace_decode_routed_tiles(monkeypatch):
+    monkeypatch.delenv('GC_MOE_NVFP4_ROUTED_M', raising=False)
+    # One routed tile per token count for both random and concentrated routing.
+    for shared, expected in ((0, (96, 96, 128)), (1, (96, 96, 96))):
+        tiles = tuple(gc_moe.get_block_m_for_gc_moe_nvfp4(
+            8, GLM52['num_experts'], 256, n, GLM52['num_topk'],
+            intermediate_hidden=GLM52['intermediate_hidden'], num_shared_experts=shared,
+        )[0] for n in (64, 128, 256))
+        assert tiles == expected
 
 
 def test_block_m_query_with_shared(monkeypatch):
@@ -138,19 +176,17 @@ def test_dispatch_launch_order():
         assert gated_roles == ([2] if shared_on_dispatch else [4, 2])
 
 
-def test_shared_weight_cache_policies(monkeypatch):
+def test_shared_weight_cache_policies():
     from gc_moe.jit_kernels.heuristics.nvfp4_gc_moe import get_l2_policies
     from gc_moe.layout.nvfp4_gc_moe import SHARED_M_TILES
     from gc_moe.ptx.ld_st import EVICT_FIRST, EVICT_LAST, EVICT_NORMAL
 
-    monkeypatch.delenv('GC_MOE_NVFP4_L2_POLICY', raising=False)
     tile = min(SHARED_M_TILES)
     for tokens in (1, tile):
-        assert get_l2_policies(tokens, 4, 16, tile, tile, True)[2:4] == (EVICT_FIRST, EVICT_LAST)
-    assert get_l2_policies(tile + 1, 4, 16, tile, tile, True)[2:4] == (EVICT_NORMAL, EVICT_NORMAL)
+        assert get_l2_policies(tokens, 4, 16, tile, tile, True, override=None)[2:4] == (EVICT_FIRST, EVICT_LAST)
+    assert get_l2_policies(tile + 1, 4, 16, tile, tile, True, override=None)[2:4] == (EVICT_NORMAL, EVICT_NORMAL)
 
-    monkeypatch.setenv('GC_MOE_NVFP4_L2_POLICY', 'NFLF')
-    assert get_l2_policies(1, 4, 16, tile, tile, True) == (
+    assert get_l2_policies(1, 4, 16, tile, tile, True, override="NFLF") == (
         EVICT_NORMAL, EVICT_FIRST, EVICT_LAST, EVICT_LAST, EVICT_FIRST)
 
 
@@ -177,8 +213,10 @@ def test_scale_workspace_capacity():
     )
 
     capacity = 1920
-    ring, sf_ring = get_ring_tokens(8, 128, capacity, 4, 6144, 3072, 148)
-    layout = NVFP4GCBufferLayout(8, 128, capacity, 4, 6144, 3072, ring, sf_ring, 1)
+    geometry = (8, GLM52['num_experts'], capacity, GLM52['num_topk'],
+                GLM52['hidden'], GLM52['intermediate_hidden'])
+    ring, sf_ring = get_ring_tokens(*geometry, 148)
+    layout = NVFP4GCBufferLayout(*geometry, ring, sf_ring, 1)
     views = layout.views
     shared_sf_rows = views['shared_l1_acts_sf'].shape[0]
     for tokens, sf_rows, tiles in ((ring, sf_ring, CANDIDATE_BLOCK_M),
@@ -555,7 +593,8 @@ class Comparison:
                 features, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True,
             )
             _, gc_shared_m = gc_moe.get_block_m_for_gc_moe_nvfp4(
-                self.world, args.num_experts, self.gc.num_max_tokens_per_rank, tokens, args.num_topk)
+                self.world, self.gc.num_experts, self.gc.num_max_tokens_per_rank, tokens, self.gc.num_topk,
+                intermediate_hidden=self.gc.intermediate_hidden, num_shared_experts=self.gc.num_shared_experts)
             mega_bm = self.dg.get_block_m_for_mega_moe_nvfp4(
                 self.world, args.num_experts, self.mega.num_max_tokens_per_rank, tokens, args.num_topk)
             _stage_shared(self.gc, sx, ss, gc_shared_m)
@@ -648,6 +687,110 @@ def capture(fn):
     return graph
 
 
+def check_empty_rank_hot_experts(pair, device):
+    args = pair.args
+    capacity = args.num_max_tokens_per_rank
+    late_rank = 1
+    tokens_per_rank = [capacity] * pair.world
+    tokens_per_rank[0] = 0
+    if pair.world > 2:
+        # Mix a late single-CTA source with full-capacity sources on the same replay.
+        tokens_per_rank[late_rank] = min(2, capacity)
+    tokens = tokens_per_rank[pair.rank]
+    pair.stage(tokens, masked=False)
+    storage = torch.full((capacity + 2, args.hidden), -8192, dtype=torch.bfloat16, device=device)
+    output = storage[1:1 + tokens]
+    reference = torch.empty_like(output)
+    stats = torch.zeros(pair.local_experts, dtype=torch.int32, device=device)
+    slots = torch.arange(args.num_topk, device=device)
+    local_experts = torch.arange(pair.local_experts, device=device) + pair.rank * pair.local_experts
+    # Warm the exact graph bindings. Also populate inactive rows with valid routes:
+    # an accidental dispatch past the local token count would change the oracle.
+    for buf in (pair.gc, pair.mega):
+        buf.topk_idx.copy_(slots.expand_as(buf.topk_idx))
+    pair.run_gc(output, stats)
+    graph = capture(lambda: pair.run_gc(output, stats))
+    routes = (slots, (pair.local_experts + slots) % args.num_experts,
+              torch.full_like(slots, -1), slots)
+    saved_outputs = torch.empty((len(routes), *storage.shape), device=device, dtype=storage.dtype)
+    saved_counts = torch.empty((len(routes), pair.local_experts), device=device, dtype=stats.dtype)
+    dist.barrier()
+    # Reuse both receive banks with changed routes. Queue the whole sequence
+    # before any cross-rank check so a late source can overlap other ranks.
+    for step, ids in enumerate(routes):
+        pair.gc.topk_idx[:tokens].copy_(ids.expand(tokens, -1))
+        stats.zero_()
+        output.fill_(float('nan'))
+        if pair.rank == late_rank:
+            torch.cuda._sleep(2_000_000)
+        graph.replay()
+        saved_outputs[step].copy_(storage)
+        saved_counts[step].copy_(stats)
+
+    for step, ids in enumerate(routes):
+        pair.mega.topk_idx[:tokens].copy_(ids.expand(tokens, -1))
+        pair.run_mega(reference)
+        saved = saved_outputs[step]
+        agreement = compare(saved[1:1 + tokens], reference)
+        expected = (local_experts[:, None] == ids).sum(1) * sum(tokens_per_rank)
+        valid = ((saved_counts[step] == expected).all() & (saved[0] == -8192).all()
+                 & (saved[1 + tokens:] == -8192).all()).int()
+        dist.all_reduce(valid, op=dist.ReduceOp.MIN)
+        if not valid.item() or not gc_mega_agree(agreement, args):
+            raise AssertionError(f'bad skewed replay at step {step}: {agreement}')
+
+
+def check_routed_schedule_replay(pair, device):
+    from gc_moe.layout.nvfp4_gc_moe import SIGNAL_OFFSETS
+
+    tokens = pair.args.num_max_tokens_per_rank
+    buf = pair.gc
+    m, _ = gc_moe.get_block_m_for_gc_moe_nvfp4(
+        pair.world, buf.num_experts, tokens, tokens, buf.num_topk,
+        intermediate_hidden=buf.intermediate_hidden, num_shared_experts=buf.num_shared_experts)
+    if (pair.local_experts < 3 or pair.world * tokens < 7 * m + 1
+            or pair.gc.layout.ring_tokens < 8 * m):
+        return None
+
+    pair.stage(tokens, masked=False)
+    output = torch.empty((tokens, pair.args.hidden), dtype=torch.bfloat16, device=device)
+    reference = torch.empty_like(output)
+    stats = torch.zeros(pair.local_experts, device=device, dtype=torch.int32)
+    global_rows = pair.rank * tokens + torch.arange(tokens, device=device)
+    local_counts = torch.zeros_like(stats)
+    ready = pair.gc.buffer.view(torch.int32)[SIGNAL_OFFSETS['routed_count_ready'] // 4]
+    patterns = ((m, 2 * m, 3 * m - 1), (7 * m,), (7 * m + 1,), (7 * m,), (m, 2 * m, 3 * m - 1))
+    result = []
+    graph = None
+    for counts in patterns:
+        ids = torch.full_like(pair.gc.topk_idx[:tokens], -1)
+        start = 0
+        for expert, count in enumerate(counts):
+            ids[:, 0].masked_fill_((global_rows >= start) & (global_rows < start + count), expert)
+            start += count
+        for buf in (pair.gc, pair.mega):
+            buf.topk_idx[:tokens].copy_(ids)
+        if graph is None:
+            pair.run_gc(output, stats)
+            graph = capture(lambda: pair.run_gc(output, stats))
+        stats.zero_()
+        output.fill_(float('nan'))
+        graph.replay()
+        pair.run_mega(reference)
+        metrics = compare(output, reference)
+        local_counts.zero_()
+        blocks = [(count + m - 1) // m for count in counts]
+        if pair.rank == 0:
+            local_counts[:len(counts)] = torch.tensor(counts, device=device, dtype=stats.dtype)
+        expected_blocks = sum(blocks) if pair.rank == 0 else 0
+        correct = ((stats == local_counts).all() & (ready == expected_blocks)).int()
+        dist.all_reduce(correct, op=dist.ReduceOp.MIN)
+        if not correct.item() or not gc_mega_agree(metrics, pair.args):
+            raise AssertionError(f'routed replay failed for M={m}, blocks={blocks}: {metrics}')
+        result.append(dict(expert_blocks=blocks, routed_m=m, stats=True, **metrics))
+    return result
+
+
 def main(shared=False, shared_boundary_check=None):
     parser = make_parser(shared, __doc__)
     parser.add_argument('--case-category', choices=('default', 'boundary', 'asymmetric'), default='default')
@@ -670,9 +813,15 @@ def main(shared=False, shared_boundary_check=None):
             else:
                 raise AssertionError('accepted a contiguous output with a two-byte offset')
             report['unaligned_output_rejected'] = True
+            schedule_replay = check_routed_schedule_replay(pair, device)
+            if schedule_replay is not None:
+                report['routed_schedule_replay'] = schedule_replay
             if shared_boundary_check is not None:
                 shared_boundary_check(device)
                 report['shared_intermediate_128'] = True
+        if args.case_category == 'asymmetric' and pair.world > 1:
+            check_empty_rank_hot_experts(pair, device)
+            report['empty_rank_hot_experts'] = True
         stats_gc = torch.zeros(pair.local_experts, device=device, dtype=torch.int32)
         stats_mega = torch.zeros_like(stats_gc)
         expected_gc = torch.zeros_like(stats_gc)

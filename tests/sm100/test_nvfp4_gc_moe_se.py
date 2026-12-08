@@ -1,4 +1,4 @@
-"""Compare fused MXFP8 shared experts in NVFP4 GC and NVFP4 Mega MoE."""
+"""Compare fused FP8 shared experts in NVFP4 GC and NVFP4 Mega MoE."""
 
 from unittest.mock import patch
 from weakref import ref
@@ -60,7 +60,9 @@ def check_shared_intermediate_128(device):
         buf.topk_idx[:tokens].fill_(-1)
         routed_expected = (x * torch.where(double_gate[cols], 48, 24)
                            * torch.where(rows < i, 1, -1) * (peer + 1))
-        _, shared_m = gc_moe.get_block_m_for_gc_moe_nvfp4(world, world, buf.num_max_tokens_per_rank, tokens, 1)
+        _, shared_m = gc_moe.get_block_m_for_gc_moe_nvfp4(
+            world, buf.num_experts, buf.num_max_tokens_per_rank, tokens, buf.num_topk,
+            intermediate_hidden=buf.intermediate_hidden, num_shared_experts=buf.num_shared_experts)
         _stage_shared(buf, x.expand(tokens, h).to(torch.float8_e4m3fn),
                       torch.full((tokens, h // 128), 0x7f7f7f7f, device=device, dtype=torch.int32), shared_m)
         for recipe in ((1, 1, 32), (1, 128, 128)):

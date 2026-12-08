@@ -1,5 +1,5 @@
 #!/bin/bash
-# NVFP4 routed decode accuracy and latency for MiniMax M3.1 Flash and GLM-5.2.
+# NVFP4 routed decode accuracy and latency for GLM-5.2.
 # Usage: bash scripts/run_nvfp4.sh [GC_MOE_NUM_GPUS] [both|test|bench] [Python overrides...]
 # Compare GC MoE with DeepGEMM Mega MoE and optionally FlashInfer MegaMoE.
 # Sweep 1..256 tokens per rank by powers of two with CUDA Graph timing.
@@ -32,17 +32,17 @@ bash scripts/run_nvfp4.sh    [world_size] [both|test|bench] [options]
 bash scripts/run_nvfp4_se.sh [world_size] [both|test|bench] [options]
 
 The routed suite compares GC, DeepGEMM Mega and FlashInfer Mega. The fused SE
-suite compares GC and DeepGEMM Mega. Both default to 8 GPUs, both stages and
-both models, sweeping 1 to 256 decode tokens per rank by powers of two.
+suite compares GC and DeepGEMM Mega. Both default to 8 GPUs and run GLM-5.2 accuracy and latency
+tests for 1 to 256 decode tokens per rank by powers of two.
 
-  --models CSV            minimax-m3.1-flash,glm5.2 (default: both)
+  --models CSV            glm5.2 (default)
   --test-categories CSV   default,boundary,asymmetric (default: all three)
   Additional arguments are forwarded to the Python test or benchmark.
 
 NVFP4 scheduling controls
-  GC_MOE_DISPATCH_SMS          Requested dispatch SMs. Auto starts with one per
-                               rank, capped at one eighth of the device and
-                               floored at the driver minimum. CUDA aligns the split.
+  GC_MOE_DISPATCH_SMS          Requested dispatch SMs. Auto uses two per rank if
+                               2 * intermediate < hidden, otherwise one per rank.
+                               The device limits and CUDA alignment apply.
   GC_MOE_NVFP4_ROUTED_M        Routed tile M: 16,32,64,96,128,192,240 (auto).
   GC_MOE_NVFP4_SHARED_M        Separate node tile M: 16,32,64,128 (auto).
   GC_MOE_NVFP4_SHARED_CONTEXT  Green context for that node: compute (default)
@@ -160,9 +160,9 @@ GC_MOE_BENCH_PORT=${GC_MOE_BENCH_PORT:-29502}
 
 # tag|hidden|intermediate|experts|topk|shared|sharedK|activation|alpha|clamp|route_scale
 BENCH_MODELS=(
-    "minimax-m3.1-flash|6144|3072|128|4|1|32|swiglu_oai|1.702|7|2"
     "glm5.2|6144|2048|256|8|1|128|swiglu|1|10|1"
 )
+# Each model tag must be unique because it also identifies the result files.
 
 # --- Model selection ---------------------------------------------------------
 # `--models <csv>` / `--models=<csv>` is consumed here (never forwarded to the
