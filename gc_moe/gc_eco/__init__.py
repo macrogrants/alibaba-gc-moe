@@ -270,7 +270,9 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
                        eplb_logical_experts: int = 0,
                        block_m: int = 0,
                        shared_block_m: int = 0,
-                       shared_single_wave: Optional[bool] = None) -> None:
+                       shared_single_wave: Optional[bool] = None,
+                       routed_tokens_hint: Optional[int] = None,
+                       eco_min_block_m: int = 0) -> None:
     """Run plain, fused EPLB, or online ECO with this operator's workspace.
 
     For online ECO, create `eco_meta` with `build_eco_meta` and warm up outside
@@ -292,4 +294,6 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
            eco_meta=eco_meta, eco_logical_experts=eco_logical_experts,
            eplb_meta=eplb_meta, eplb_logical_experts=eplb_logical_experts,
            block_m=block_m, shared_block_m=shared_block_m,
-           shared_single_wave=shared_single_wave)
+           shared_single_wave=shared_single_wave,
+           routed_tokens_hint=routed_tokens_hint,
+           eco_min_block_m=eco_min_block_m)

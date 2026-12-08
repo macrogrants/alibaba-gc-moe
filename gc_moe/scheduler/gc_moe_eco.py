@@ -41,6 +41,24 @@ from ..ptx.utils import (
 
 
 
+@cute.jit
+def _extend_eco_l1_warmup(routed_m_blocks: Uint32, l1_warmup: Uint32, l1_done: Uint32,
+                          init_l1_warmup: Uint32, first_l2_warmup: cutlass.Constexpr,
+                          l1_clusters: cutlass.Constexpr, interleave_diff: cutlass.Constexpr,
+                          num_clusters: cutlass.Constexpr) -> Uint32:
+    """Extend the active Linear1 warmup window after the ECO planner publishes replica blocks."""
+    updated = l1_warmup
+    if routed_m_blocks > Uint32(0) and l1_warmup != l1_done:
+        interleave_waves = (
+            l1_clusters + (routed_m_blocks - Uint32(1)) * interleave_diff + num_clusters - Uint32(1)
+        ) // num_clusters + Uint32(1)
+        total_l1_waves = (routed_m_blocks * l1_clusters + num_clusters - Uint32(1)) // num_clusters
+        target_warmup = min(total_l1_waves, max(Uint32(first_l2_warmup), interleave_waves))
+        if target_warmup > init_l1_warmup:
+            updated = l1_warmup + (target_warmup - init_l1_warmup)
+    return updated
+
+
 class GCBlockPhase(IntEnum):
     None_ = 0
     Linear1 = 1
@@ -387,6 +405,13 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         lane_m_blocks += (received + Uint32(block_m - 1)) // Uint32(block_m)
     routed_m_blocks = cute.arch.warp_redux_sync(lane_m_blocks, 'add')
     eco_fixed_m_blocks = routed_m_blocks
+    if cutlass.const_expr(eco):
+        if ld_volatile_u32(signals + (eco_base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4) == \
+                eco_epoch + Uint32(1):
+            routed_m_blocks = eco_load_replicas(
+                signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
+                local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
+            eco_plan_loaded = Uint32(1)
     num_clusters = compute_sms // 2
     first_l2_m_blocks = (num_clusters + l2_clusters - 1) // l2_clusters
     first_l2_warmup = (first_l2_m_blocks * l1_clusters + num_clusters - 1) // num_clusters
@@ -397,8 +422,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         total_l1_waves = (routed_m_blocks * l1_clusters + num_clusters - 1) // num_clusters
         l1_warmup = min(total_l1_waves, max(Uint32(first_l2_warmup), interleave_warmup))
     if cutlass.const_expr(eco):
-        if routed_m_blocks == Uint32(0):
+        if eco_plan_loaded == Uint32(0) and routed_m_blocks == Uint32(0):
             l1_warmup = Uint32(first_l2_warmup)
+    init_l1_warmup = l1_warmup
     l1_done = Uint32(0xffffffff)
     local_expert = Uint32(0)
     m_block = Uint32(0)
@@ -419,6 +445,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                             signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
                             local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                         eco_plan_loaded = Uint32(1)
+                        l1_warmup = _extend_eco_l1_warmup(
+                            routed_m_blocks, l1_warmup, l1_done, init_l1_warmup,
+                            first_l2_warmup, l1_clusters, interleave_diff, num_clusters)
                 if task_idx >= routed_m_blocks * l1_clusters:
                     l1_warmup = l1_done
                 else:
@@ -441,6 +470,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                                     signals, rank_idx, eco_epoch, fixed_mask_t, expert_counts, Int32(lane),
                                     local_experts, block_m, eco_base, num_ranks, block, eco_light_wait)
                                 eco_plan_loaded = Uint32(1)
+                                l1_warmup = _extend_eco_l1_warmup(
+                                    routed_m_blocks, l1_warmup, l1_done, init_l1_warmup,
+                                    first_l2_warmup, l1_clusters, interleave_diff, num_clusters)
             else:
                 task_idx = claim_task(l2_count_ptr, Int32(lane))
                 if cutlass.const_expr(eco):

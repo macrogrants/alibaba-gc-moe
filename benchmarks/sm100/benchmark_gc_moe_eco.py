@@ -528,19 +528,23 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
               f"cold_l2={args.cold_l2}, calls={len(call_ids)} ===", flush=True)
 
     for name, kind, P, path, p2l_override, tags in modes:
-        if orig_sr is None:
-            os.environ.pop("GC_MOE_SELF_ROUTE", None)
-        else:
-            os.environ["GC_MOE_SELF_ROUTE"] = orig_sr
         # ECO is single-switch self-route by default; non-ECO modes honor @sr0 / @sr1 tags.
         if kind != "eco":
             os.environ["GC_MOE_SELF_ROUTE"] = "0" if "sr0" in tags else ("1" if "sr1" in tags else (orig_sr or "0"))
+        elif orig_sr is None:
+            os.environ.pop("GC_MOE_SELF_ROUTE", None)
+        else:
+            os.environ["GC_MOE_SELF_ROUTE"] = orig_sr
         skew_us = 0.0
         empty_quarter = "tr0" in tags
         dp_imb = "dpimb" in tags
+        bm_tag = 0
+        use_eco_bm = (kind == "eco") or ("ecobm" in tags)
         for tg in tags:
             if tg.startswith("skew="):
                 skew_us = float(tg.split("=", 1)[1])
+            elif tg.startswith("bm="):
+                bm_tag = int(tg.split("=", 1)[1])
         eff_sw = False if "nosw" in tags else args.shared_single_wave
 
         L = P // R
@@ -584,8 +588,8 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
                 dist.group.WORLD, P, T, TOPK, HIDDEN, INTER, num_shared_experts=NS)
             block_query = (R, P, buf.num_max_tokens_per_rank, T, TOPK)
             bm = gc_moe.get_block_m_for_gc_moe_eco(
-                *block_query, block_m=args.block_m,
-                logical_experts=E if kind == "eco" else 0)
+                *block_query, block_m=bm_tag or args.block_m,
+                logical_experts=E if use_eco_bm else 0)
             sbm = gc_moe.get_block_m_for_gc_moe_eco(
                 *block_query,
                 shared=True, hidden=HIDDEN, intermediate=INTER, num_shared_experts=NS,

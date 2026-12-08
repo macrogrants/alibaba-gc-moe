@@ -33,6 +33,7 @@ from ..common.math import (
     warp_inclusive_sum,
 )
 from ..common.tma_copy import load_mixed_k128_tma, use_small_tile_path
+from ..eco.meta import eco_lean_table_words
 from ..layout.gc_moe_eco import (
     ECO_SIGNAL_OFFSETS,
     ECO_PLAN_WARPS,
@@ -366,7 +367,8 @@ class GCMoERoleKernel:
         _p = num_ranks * local_experts
         _em_w = (local_experts + 31) // 32
         _cm_words = eco_logical_experts if num_ranks <= 32 else 2 * eco_logical_experts
-        _lean_words = 128 if num_ranks <= 32 else 224
+        _, _lean_words = (eco_lean_table_words(num_ranks, _p, eco_logical_experts)
+                          if self.eco else (32, 128 if num_ranks <= 32 else 224))
         _max_g = max(0, _p - eco_logical_experts)
         _max_k = min(_max_g, eco_logical_experts) if _max_g > 0 else 1
         _max_u = min(2 * _max_g, _p) if _max_g > 0 else 1
@@ -545,9 +547,10 @@ class GCMoERoleKernel:
             self.eco and self.self_route and num_ranks <= 64 and eco_local_rep)
         if self.eco_local_rep_idx:
             self.eco_owner_gate = False
+        _dyn_cm_env = os.environ.get('GC_MOE_ECO_DYN_CM', '0') == '1'
         self.eco_rank_major_rep = bool(self.eco and self.eco_local_rep_idx and num_ranks <= 64)
         self.eco_peel_bs = bool(self.eco and self.self_route and not self.eco_rank_major_rep)
-        self.eco_dyn_copymask = bool(self.eco_rank_major_rep)
+        self.eco_dyn_copymask = bool(self.eco_rank_major_rep and _dyn_cm_env)
         self.eco_dyn_copymask_words = (
             (self.eco_base + eco_dyn_copymask_offset(num_ranks, num_ranks * local_experts, capacity)) // 4
             if self.eco_dyn_copymask else 0)
@@ -588,15 +591,18 @@ class GCMoERoleKernel:
             _meta_smem = self.total_scan_stage_bytes + self.self_route_waves * _meta_stage_max_bytes
             if _meta_smem > pull_region_bytes:
                 self.pull_meta = 0
-        # Warp-specialized CTA 15 early planner launch: Warps 0..eco_plan_warps-1 enter `eco_plan_in_role1`
-        # using `pull[0 .. _plan_smem_cap)` while Warps eco_plan_warps..23 concurrently push/scan CTA 15's
-        # peer ranks into `pull[_plan_smem_cap .. _plan_smem_cap + _ws_scan_need_bytes)`.
-        _ws_plan_off_bytes = _plan_smem_cap
+        # Warp-specialized planner launch on CTA(pull_sms): Warps 0..eco_plan_warps-1 enter
+        # `eco_plan_in_role1` using `pull[0 .. _plan_smem_cap)` while Warps eco_plan_warps..23
+        # concurrently push/scan their assigned peers in `pull[_ws_plan_off_bytes ..)` disjointly.
+        _ws_plan_off_bytes = max(
+            _plan_smem_cap,
+            self.eco_plan_warps * self.pull_stages * self.pull_bytes if self.eco_fused_plan else 0,
+        )
         _ws_scan_need_bytes = self.total_scan_stage_bytes
         self.eco_ws_plan = bool(
-            self.pull_sms >= self.num_ranks and
             self.eco_cta15_pull and self.pull_meta == 0 and
-            self.num_tokens * self.topk <= 512 and
+            self.self_route_waves == 1 and
+            self.self_route_waves * self.num_tokens * self.topk <= 1024 and
             self.dispatch_warps >= max(self.eco_plan_warps + 6,
                                        self.eco_plan_warps + self.self_route_waves) and
             _ws_plan_off_bytes + _ws_scan_need_bytes <= pull_region_bytes)
@@ -888,14 +894,15 @@ class GCMoERoleKernel:
                        source_idx: cute.Tensor, tensor_maps: cute.Tensor,
                        pull: cute.Pointer, pull_bar: cute.Pointer,
                        rank_idx: Uint32, lane: Uint32, gen: Uint32,
-                       physical_warp: Int32, token_idx: Uint32,
+                       block: Int32, physical_warp: Int32, token_idx: Uint32,
                        current_expert: Int32, expert_start: Uint32,
                        expert_end: Uint32, pool_block_offset: Uint32,
                        stored_rank_count: cute.Tensor, expert_counts: cute.Tensor,
                        expert_starts: cute.Tensor, eco_canons: cute.Tensor,
                        eco_fixed_tokens: Uint32, eco_fixed_m_blocks: Uint32,
                        fixed_mask_t: cute.Tensor, eco_n_rep: Uint32,
-                       eco_epoch: Uint32, eco_plan_loaded: Uint32) -> None:
+                       eco_epoch: Uint32, eco_plan_loaded: Uint32,
+                       eco_rwid: Uint32) -> None:
         """Pipelined pull: each iteration resolves the next token and issues
         its remote load into the idle staging buffer before draining the
         in-flight one, so the remote flight hides resolution + SF work."""
@@ -937,9 +944,14 @@ class GCMoERoleKernel:
         il_es = Uint32(0)
         il_ee = Uint32(0)
         il_pbo = Uint32(0)
-        token_stride = Uint32(self.pull_sms * self.dispatch_warps)
+        fixed_stride = Uint32(self.pull_sms * self.dispatch_warps)
+        rep_stride = Uint32(self.dispatch_sms * self.dispatch_warps) if self.eco_fused_plan else fixed_stride
         for eco_phase in cutlass.range_constexpr((3 if self.eco_interleave else 2) if self.eco else 1):
+            cur_stride = rep_stride if (self.eco and eco_phase == 1) else fixed_stride
             phase_bound = Int32(self.local_experts)
+            if cutlass.const_expr(self.eco_fused_plan and eco_phase == 0):
+                if Uint32(block) >= Uint32(self.pull_sms):
+                    current_expert = Int32(self.local_experts)
             if cutlass.const_expr(self.eco and eco_phase == 2):
                 current_expert = Int32(self.local_experts)
                 if il_early != Uint32(0):
@@ -950,10 +962,12 @@ class GCMoERoleKernel:
                     pool_block_offset = il_pbo
                 cached_rank_expert = Int32(-1)
             if cutlass.const_expr(self.eco and eco_phase == 1):
-                if cutlass.const_expr(self.eco_interleave):
+                if cutlass.const_expr(self.eco_fused_plan):
+                    token_idx = eco_fixed_tokens + eco_rwid
+                elif cutlass.const_expr(self.eco_interleave):
                     if il_early != Uint32(0):
-                        token_idx = token_idx + (eco_fixed_tokens - token_idx + token_stride - Uint32(1)) // \
-                            token_stride * token_stride
+                        token_idx = token_idx + (eco_fixed_tokens - token_idx + cur_stride - Uint32(1)) // \
+                            cur_stride * cur_stride
                 if eco_plan_loaded == Uint32(0) and eco_n_rep > Uint32(0):
                     self._eco_load_plan(signals, rank_idx, eco_epoch,
                                         fixed_mask_t, expert_counts, lane,
@@ -1154,7 +1168,7 @@ class GCMoERoleKernel:
                 pend_full_inc = full_increment
                 pend_empty = empty_target
                 parity ^= Uint32(1)
-                token_idx += token_stride
+                token_idx += cur_stride
                 current_expert, expert_start, expert_end, pool_block_offset = \
                     advance_expert(
                         expert_counts, token_idx, current_expert,
@@ -2215,14 +2229,36 @@ class GCMoERoleKernel:
                                 cute.arch.cp_async_bulk_wait_group(0)
                             bar_warp_sync()
 
-                    # Sub-phase C: Post-wave parallel local replica `source_idx` builder (`Pass 2`) + single unified `fence_gpu()`
+                    # Sub-phase C: Concurrent fixed-slot `scan_sum` publish (warp 0) + local replica `source_idx` builder (`rel_warp >= 1`)
                     if cutlass.const_expr(self.eco):
                         if scan_owned > Uint32(0):
-                            if cutlass.const_expr(self.eco_local_rep_idx):
+                            fence_gpu()
+                            if ws_is_plan_cta:
+                                sync_aligned(scan_warps_plan * 32, 8)
+                            else:
+                                sync_aligned(scan_warps_norm * 32, 8)
+                            if rel_warp == Uint32(0):
+                                for scan_wave2 in cutlass.range_constexpr((self.local_experts + 31) // 32):
+                                    scan_e2 = Uint32(scan_wave2 * 32) + lane
+                                    scan_pub_ok2 = scan_e2 < Uint32(self.local_experts)
+                                    if cutlass.const_expr(self.eco_local_rep_idx):
+                                        scan_pub_ok2 = scan_pub_ok2 and (
+                                            ((fixed_mask_t[scan_wave2] >> lane) & Uint32(1)) != Uint32(0))
+                                    if scan_pub_ok2:
+                                        fix_tot_cta = Uint32(0)
+                                        for scan_k2 in cutlass.range_constexpr(self.self_route_waves):
+                                            scan_src_k2 = scan_block + Uint32(scan_k2 * self.scan_sms)
+                                            if scan_src_k2 < Uint32(self.num_ranks):
+                                                fix_tot_cta += scan_cnt[scan_src_k2 * Uint32(self.local_experts) + scan_e2]
+                                        red_gpu_add_u64(
+                                            scan_sum + scan_e2 * Uint32(2),
+                                            (Uint64(scan_owned * Uint32(self.dispatch_sms)) << Uint64(32)) | Uint64(fix_tot_cta))
+                            elif cutlass.const_expr(self.eco_local_rep_idx):
+                                _rep_ws = scan_warps - Uint32(1)
                                 n_rep_slots = eco_n_rep
                                 if n_rep_slots > Uint32(0):
                                     total_rep_pairs = scan_owned * n_rep_slots
-                                    pair_idx = rel_warp
+                                    pair_idx = rel_warp - Uint32(1)
                                     while pair_idx < total_rep_pairs:
                                         rep_k = pair_idx // n_rep_slots
                                         rep_pack = copies_pk[Uint32(s_reps_off) + (pair_idx - rep_k * n_rep_slots)]
@@ -2276,44 +2312,21 @@ class GCMoERoleKernel:
                                                 gen * Uint32(self.num_ranks * self.local_experts) + \
                                                 slot_ri * Uint32(self.num_ranks) + rep_src
                                             st_global_u32(scan_rrow32, rep_cnt)
-                                        pair_idx += scan_warps
-                            fence_gpu()
-                            if ws_is_plan_cta:
-                                sync_aligned(scan_warps_plan * 32, 8)
-                            else:
-                                sync_aligned(scan_warps_norm * 32, 8)
-                            if rel_warp == Uint32(0):
-                                for scan_wave2 in cutlass.range_constexpr((self.local_experts + 31) // 32):
-                                    scan_e2 = Uint32(scan_wave2 * 32) + lane
-                                    scan_pub_ok2 = scan_e2 < Uint32(self.local_experts)
-                                    if cutlass.const_expr(self.eco_local_rep_idx):
-                                        scan_pub_ok2 = scan_pub_ok2 and (
-                                            ((fixed_mask_t[scan_wave2] >> lane) & Uint32(1)) != Uint32(0))
-                                    if scan_pub_ok2:
-                                        fix_tot_cta = Uint32(0)
-                                        for scan_k2 in cutlass.range_constexpr(self.self_route_waves):
-                                            scan_src_k2 = scan_block + Uint32(scan_k2 * self.scan_sms)
-                                            if scan_src_k2 < Uint32(self.num_ranks):
-                                                fix_tot_cta += scan_cnt[scan_src_k2 * Uint32(self.local_experts) + scan_e2]
-                                        red_gpu_add_u64(
-                                            scan_sum + scan_e2 * Uint32(2),
-                                            (Uint64(scan_owned * Uint32(self.dispatch_sms)) << Uint64(32)) | Uint64(fix_tot_cta))
-                            elif cutlass.const_expr(self.eco_local_rep_idx):
-                                _rep_ws2 = scan_warps - Uint32(1)
-                                n_rep_slots2 = eco_n_rep
-                                if n_rep_slots2 > Uint32(0) and lane == Uint32(0):
-                                    total_rep_pairs2 = scan_owned * n_rep_slots2
-                                    pair_idx2 = rel_warp - Uint32(1)
-                                    while pair_idx2 < total_rep_pairs2:
-                                        rep_k2 = pair_idx2 // n_rep_slots2
-                                        rep_pack2 = copies_pk[Uint32(s_reps_off) + (pair_idx2 - rep_k2 * n_rep_slots2)]
-                                        slot_ri2 = rep_pack2 >> Uint32(16)
-                                        rep_e2 = rep_pack2 & Uint32(0xffff)
-                                        rep_cnt2 = scan_lcnt[rep_k2 * Uint32(self.route_experts) + rep_e2]
-                                        red_gpu_add_u64(
-                                            scan_sum + slot_ri2 * Uint32(2),
-                                            (Uint64(self.dispatch_sms) << Uint64(32)) | Uint64(rep_cnt2))
-                                        pair_idx2 += _rep_ws2
+                                        pair_idx += _rep_ws
+                                    fence_gpu()
+                                    bar_warp_sync()
+                                    if lane == Uint32(0):
+                                        pair_idx2 = rel_warp - Uint32(1)
+                                        while pair_idx2 < total_rep_pairs:
+                                            rep_k2 = pair_idx2 // n_rep_slots
+                                            rep_pack2 = copies_pk[Uint32(s_reps_off) + (pair_idx2 - rep_k2 * n_rep_slots)]
+                                            slot_ri2 = rep_pack2 >> Uint32(16)
+                                            rep_e2 = rep_pack2 & Uint32(0xffff)
+                                            rep_cnt2 = scan_lcnt[rep_k2 * Uint32(self.route_experts) + rep_e2]
+                                            red_gpu_add_u64(
+                                                scan_sum + slot_ri2 * Uint32(2),
+                                                (Uint64(self.dispatch_sms) << Uint64(32)) | Uint64(rep_cnt2))
+                                            pair_idx2 += _rep_ws
                 if (not ws_plan_thread) and rel_warp < Uint32(self.self_route_waves):
                     tma_store_wait_read_0()
                 if not ws_is_plan_cta:
@@ -2713,26 +2726,14 @@ class GCMoERoleKernel:
             _rep_hi_cnt = self.pull_sms - _rep_hi_base
             _eco_rwid = Uint32(0)
             if cutlass.const_expr(self.eco_fused_plan and self.eco_modular_pull and self.pull_sms >= 4):
-                if eco_fixed_tokens > Uint32(fixed_pull_warps):
-                    if cutlass.const_expr(self.eco_cta15_pull):
-                        if Uint32(block) == Uint32(self.pull_sms):
-                            if Uint32(physical_warp) < Uint32(self.eco_plan_warps):
-                                _eco_rwid = Uint32(physical_warp)
-                            else:
-                                _eco_rwid = Uint32(self.eco_plan_warps + self.pull_sms * self.dispatch_warps) + (
-                                    Uint32(physical_warp) - Uint32(self.eco_plan_warps))
-                        else:
-                            _eco_rwid = Uint32(self.eco_plan_warps) + \
-                                Uint32(physical_warp) * Uint32(self.pull_sms) + (Uint32(self.pull_sms - 1) - Uint32(block))
-                    else:
-                        if Uint32(block) == Uint32(self.pull_sms):
-                            _eco_rwid = Uint32(physical_warp)
-                        else:
-                            _eco_rwid = Uint32(self.dispatch_warps) + \
-                                Uint32(physical_warp) * Uint32(self.pull_sms) + (Uint32(self.pull_sms - 1) - Uint32(block))
-                elif Uint32(block) == Uint32(self.pull_sms):
+                # Never assign CTA(pull_sms) planner warps to Replica Block 0 (`_eco_rwid = 0..15`),
+                # because `EcoPlanKernel`'s off-critical-path tail runs on CTA(pull_sms) after
+                # `eco_plan_ready` and would otherwise stall the very first replica MMA block.
+                if Uint32(block) == Uint32(self.pull_sms):
                     _eco_rwid = Uint32(self.pull_sms * self.dispatch_warps) + Uint32(physical_warp)
-                elif self.num_tokens >= 64 and eco_fixed_tokens <= Uint32((self.pull_sms - 2) * self.dispatch_warps):
+                elif self.num_tokens >= 64 and (
+                        self.num_tokens > 128 or
+                        eco_fixed_tokens <= Uint32((self.pull_sms - 2) * self.dispatch_warps)):
                     _eco_rwid = Uint32(physical_warp) * Uint32(self.pull_sms) + (Uint32(self.pull_sms - 1) - Uint32(block))
                 elif Uint32(block) >= Uint32(_rep_hi_base):
                     _eco_rwid = Uint32(physical_warp) * Uint32(_rep_hi_cnt) + (Uint32(self.pull_sms - 1) - Uint32(block))
@@ -2806,14 +2807,13 @@ class GCMoERoleKernel:
             pc_res = Uint32(0)
             pc_abs = Uint32(0)
             if cutlass.const_expr(self.use_pull_pipeline):
-                if not self.eco_fused_plan or Uint32(block) < Uint32(self.pull_sms):
-                    self._pull_pipeline(
-                        signals, peer_ptrs, source_idx, tensor_maps, pull, pull_bar,
-                        rank_idx, lane, gen, physical_warp, token_idx,
-                        current_expert, expert_start, expert_end, pool_block_offset,
-                        stored_rank_count, expert_counts, expert_starts, eco_canons,
-                        eco_fixed_tokens, eco_fixed_m_blocks,
-                        fixed_mask_t, eco_n_rep, eco_epoch, eco_plan_loaded)
+                self._pull_pipeline(
+                    signals, peer_ptrs, source_idx, tensor_maps, pull, pull_bar,
+                    rank_idx, lane, gen, block, physical_warp, token_idx,
+                    current_expert, expert_start, expert_end, pool_block_offset,
+                    stored_rank_count, expert_counts, expert_starts, eco_canons,
+                    eco_fixed_tokens, eco_fixed_m_blocks,
+                    fixed_mask_t, eco_n_rep, eco_epoch, eco_plan_loaded, _eco_rwid)
                 current_expert = Int32(self.local_experts)
             while current_expert < Int32(self.local_experts):
                 if cached_rank_expert != current_expert:

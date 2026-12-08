@@ -259,31 +259,46 @@ See the [ECO operator flow](../assets/fp8_fp4_gc_moe_eco.png).
 | `fp8_fp4_gc_moe_eco` | Route tokens to available expert replicas and write the routed and optional fused shared output into `y`. |
 
 Use `eco_rebalance_place` from `gc_moe.eco` to place single-copy slots before
-replicas on each rank. Build metadata with
+replicas on each rank. By default (`lean_cap=True`), placements with at most
+four replica slots per rank and `<= 64` replicated experts for `<= 32` ranks
+(`<= 32` for `33..64` ranks) whenever `P - E < 4 * R` hit the compact register
+Lean planner fast path, while any general placement automatically falls back
+to the `<16 KB` Universal CSR-Bitmask planner. Build metadata with
 `build_eco_meta(phy2log, num_ranks, num_logical, device)` and pass it as
-`eco_meta` when launching the operator. Stage logical expert IDs in
-`topk_idx`. Use distinct IDs per token. For unequal token counts across ranks,
-each rank supplies its own `y` rows (`0..capacity`); active TMA push exchanges
-per-rank counts in-band across eager and CUDA Graph launches with no extra host
-argument. Query routed Block M using the maximum token count when pinning a
-cluster-uniform tile, or pass `block_m=0`. Warm up before CUDA Graph capture. When the placement changes,
-retire graphs captured with the old placement and call
-`sym_buffer.release_cached_launches()` on each workspace wrapper that used it.
-This waits for in-flight work and releases the wrapper's prepared weights,
-metadata and child graphs. Repack weights for the new slot order, rebuild the
-metadata, then warm up and recapture. `sym_buffer.destroy()` also releases the
-cached launches after its graphs have been retired.
+`eco_meta` when launching the operator. Treat `eco_meta` as immutable across
+launches (do not mutate it in place under `torch.inference_mode()`). Stage
+logical expert IDs in `topk_idx`. Use distinct IDs per token. For unequal token
+counts across ranks, each rank supplies its own `y` rows (`0..capacity`); active
+TMA push exchanges per-rank counts in-band across eager and CUDA Graph launches
+with no extra host argument. Pass `block_m=0` to let online ECO compute a
+cluster-uniform planner waterfill tile from live global route counts while
+compiling local rank loaders using `routed_tokens_hint` (defaulting `tokens == 0`
+to `min(capacity, 128)`), or pass explicit cluster-uniform overrides: nonzero
+`block_m`, `eco_min_block_m`, `GC_MOE_BLOCK_M`, `GC_MOE_ECO_MIN_BLOCK_M`, and
+`GC_MOE_ECO_BLOCK_M_TABLE` must match across all ranks. Optionally set
+`GC_MOE_ECO_DYN_CM=1` (default `0`) to have the online planner emit dynamic
+per-call Role-3 combine copy masks instead of reading static L2 copy masks.
+Warm up before CUDA Graph capture. When the placement changes, retire graphs
+captured with the old placement and call `sym_buffer.release_cached_launches()`
+on each workspace wrapper that used it. This waits for in-flight work and
+releases the wrapper's prepared weights, metadata and child graphs. Repack
+weights for the new slot order, rebuild a fresh `eco_meta` tensor, then warm
+up and recapture. `sym_buffer.destroy()` also releases the cached launches after
+its graphs have been retired.
 
 For fused shared experts, allocate with `num_shared_experts` and pass the
 separately packed `shared_l1_weights` and `shared_l2_weights`. Stage
 `shared_l1_acts_sf` using the block size returned by
-`get_block_m_for_gc_moe_eco(..., shared=True)` for the local token count and pass
-the selected routed tile as `block_m` when counts differ.
-For single-wave selection, also pass `hidden`, `intermediate`, and
+`get_block_m_for_gc_moe_eco(..., shared=True, logical_experts=E)` (or `eco=True`)
+for the local token count and pass the selected routed tile as `block_m` when
+counts differ. For single-wave selection, also pass `hidden`, `intermediate`, and
 `num_shared_experts`. Use the same explicit overrides as in the launch.
-Routed selection uses `block_m`, then `GC_MOE_BLOCK_M`, then
-`GC_MOE_BLOCK_M_TABLE` and the heuristic. For shared experts, `shared_block_m`
-takes precedence over `GC_MOE_SHARED_BLOCK_M` and automatic selection.
+ECO routed Block M selection uses `block_m`, then `GC_MOE_BLOCK_M`, then
+`GC_MOE_ECO_BLOCK_M_TABLE` (falling back to `GC_MOE_BLOCK_M_TABLE`), then the
+calibrated ECO heuristic (activated by `eco=True` or `logical_experts > 0`, and
+floored by `eco_min_block_m` or `GC_MOE_ECO_MIN_BLOCK_M`). For shared experts,
+`shared_block_m` takes precedence over `GC_MOE_SHARED_BLOCK_M` and automatic
+selection.
 
 ```bash
 bash scripts/run_eco.sh 8 both

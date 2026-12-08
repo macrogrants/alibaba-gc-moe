@@ -26,6 +26,7 @@ from ...eco.meta import (
     ECO_META_COPY_WORDS,
     ECO_META_HEADER_WORDS,
     build_eco_tables,
+    eco_lean_table_words,
     validate_eco_meta,
 )
 from ...impls.sm100_fp8_fp4_gc_moe_eco import GCMoERoleKernel
@@ -61,7 +62,7 @@ from ..heuristics.gc_moe_eco import (
     get_combine_geometry,
     get_role_config,
     num_max_live_pool_blocks,
-    parse_block_m_table,
+    parse_eco_block_m_table,
 )
 from .runtime_utils import (
     TmaDescriptorSpec,
@@ -768,6 +769,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
     combine_resources = (combine_reusable_bytes, combine_chunks, combine_chunk_bytes)
     layout = sym_buffer.layout
     eco_plan_grid = (0 if eco_fused_plan else 1) if eco else 0
+    emit_dyn_cm = bool(eco_local_rep and os.environ.get('GC_MOE_ECO_DYN_CM', '0') == '1')
     eco_plan_cfg = eco_plan_config(
         sym_buffer.num_experts, sym_buffer.group.size(), eco_logical,
         route_max_tokens, config.block_m,
@@ -788,8 +790,9 @@ def prepare_role_binaries(config, y: torch.Tensor,
         local_rep=eco_local_rep,
         lean_placement=lean_placement,
         auto_bm=config.auto_block_m,
-        bm_table=parse_block_m_table() if config.auto_block_m else (),
-        emit_dyn_copymask=True,
+        bm_table=parse_eco_block_m_table() if config.auto_block_m else (),
+        min_bm=config.eco_min_block_m if config.auto_block_m else 0,
+        emit_dyn_copymask=emit_dyn_cm,
     ) if eco else None
     eco_plan_key = eco_plan_cache_key(eco_plan_cfg) if eco else ''
     key = _capture_key(config, sym_buffer, context, y, l1_weights, l2_weights,
@@ -962,6 +965,16 @@ def prepare_role_binaries(config, y: torch.Tensor,
                        ctypes.c_uint32(sym_buffer.rank_idx)),)
     return list(prepared.binaries), arguments
 
+def cached_eco_logical_experts(cache: dict, eco_meta: torch.Tensor) -> int:
+    """Return the validated logical-expert count cached for `eco_meta` without GPU sync, or `0` on miss."""
+    version = None if eco_meta.is_inference() else eco_meta._version
+    prefix = (eco_meta.device, eco_meta.data_ptr(), eco_meta.numel(), version)
+    for key, value in cache.items():
+        if key[:4] == prefix:
+            return int(value[3])
+    return 0
+
+
 def _eco_dispatch_meta(cache: dict, eco_meta: torch.Tensor, num_logical: int, num_physical: int,
                        num_ranks: int) -> tuple[torch.Tensor, tuple[int, ...], int, bool]:
     """Build compact contiguous dispatch + planner metadata supporting arbitrary replica configurations
@@ -1072,10 +1085,11 @@ def _eco_dispatch_meta(cache: dict, eco_meta: torch.Tensor, num_logical: int, nu
             torch.from_numpy(tbl['rank_n_rep'].view('int32').copy()),
             torch.from_numpy(tbl['rank_rep_pack'].reshape(-1).view('int32').copy()),
         ])
-        lean_t = torch.from_numpy(tbl['lean_words'].copy())
+        lean_k_cap, _ = eco_lean_table_words(num_ranks, num_physical, num_logical)
+        lean_t = torch.from_numpy((tbl['lean_k64_words'] if lean_k_cap == 64 else tbl['lean_words']).copy())
         csr_t = torch.from_numpy(tbl['csr_words'].copy())
 
-        is_lean = bool(tbl['is_lean'])
+        is_lean = bool(tbl['is_lean_ext'])
         K_rep, U_rep = int(tbl['K_rep']), int(tbl['U_rep'])
         header_t[13] = K_rep if is_lean else 0
         u_hdr = (K_rep & 0xffff) | ((U_rep & 0xffff) << 16)

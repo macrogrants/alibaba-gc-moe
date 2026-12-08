@@ -64,6 +64,8 @@ def get_eco_plan_smem_offsets(num_physical: int, num_ranks: int,
     place('plist', 256 * 4, 16)
     for name in ('T0', 'Bk', 'de1', 'din2'):
         place(name, r_lane * 4, 4)
+    # Lean32 per-rank token totals alias CSR augmenting-edge scratch; the two paths never co-execute.
+    offsets['tok'] = offsets['de1']
     place('csh', max(64, align(max_k, 4)) * 4, 4)
     place('oadd', max(64, align(max_k, 4)) * 4, 4)
     place('emask', em_len * 4, 4)
@@ -99,8 +101,8 @@ def eco_plan_has_pull_warps(dispatch_warps: int, plan_warps: int, pull_warp_byte
 
 def get_fused_eco_plan_smem_limit(dispatch_warps: int, plan_warps: int, pull_warp_bytes: int,
                                   *, use_pull_pipeline: bool) -> int:
-    # Extra warps can start scalar pulls while the planner is still using
-    # the prefix. The double-buffered pipeline skips the entire planner CTA.
+    # In single-stage pull, extra warps start scalar pulls while the planner uses
+    # the `plan_warps` prefix; the pipelined path gates CTA-15 pull warps separately.
     available_warps = dispatch_warps
     if not use_pull_pipeline and eco_plan_has_pull_warps(dispatch_warps, plan_warps, pull_warp_bytes):
         available_warps = plan_warps

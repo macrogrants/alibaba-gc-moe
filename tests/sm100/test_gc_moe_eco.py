@@ -29,11 +29,18 @@ from gc_moe.eco.meta import (
     ECO_META_UNIT_OFFSET,
     build_eco_tables,
     build_eplb_metas,
+    eco_lean_table_words,
     eco_rebalance_place,
     eco_section,
 )
+from gc_moe.eco.plan import _can_overflow_lean_counts
 from gc_moe.gc_eco import _transpose_scales
-from gc_moe.jit_kernels.heuristics.gc_moe_eco import can_fuse_eco_plan, get_role_config, parse_block_m_table
+from gc_moe.jit_kernels.heuristics.gc_moe_eco import (
+    can_fuse_eco_plan,
+    get_role_config,
+    parse_block_m_table,
+    parse_eco_block_m_table,
+)
 from gc_moe.jit_kernels.impls.sm100_fp8_fp4_gc_moe_eco import _token_bucket
 from gc_moe.layout.gc_moe_eco import ECO_SIGNAL_OFFSETS, get_eco_plan_smem_offsets
 
@@ -151,6 +158,59 @@ def _check_block_m_overrides() -> None:
                 else:
                     raise AssertionError(f'accepted unsupported {param}')
 
+    # Verify non-ECO invariance and ECO-only calibrated thresholds / overrides.
+    with patch.dict(os.environ, {
+        'GC_MOE_BLOCK_M': '0',
+        'GC_MOE_BLOCK_M_TABLE': '',
+        'GC_MOE_ECO_BLOCK_M_TABLE': '',
+        'GC_MOE_ECO_MIN_BLOCK_M': '0',
+        'GC_MOE_SHARED_BLOCK_M': '0',
+        'GC_MOE_SHARED_SINGLE_WAVE': '0',
+    }):
+        # Static plain/eplb (eco=False, logical_experts=0) remains untouched.
+        assert query(8, 272, 128, 32, 8) == 16
+        assert query(8, 272, 128, 64, 8) == 32
+        assert query(16, 288, 128, 128, 8) == 96
+        assert query(32, 320, 128, 128, 8) == 128
+        # Calibrated online ECO selector (`eco=True` / `logical_experts > 0`).
+        assert query(8, 272, 128, 16, 8, logical_experts=256) == 32
+        assert query(8, 272, 128, 32, 8, logical_experts=256) == 32
+        assert query(8, 272, 128, 64, 8, logical_experts=256) == 64
+        assert query(8, 272, 128, 128, 8, logical_experts=256) == 96
+        assert query(16, 288, 128, 16, 8, logical_experts=256) == 32
+        assert query(16, 288, 128, 32, 8, logical_experts=256) == 64
+        assert query(16, 288, 128, 64, 8, logical_experts=256) == 64
+        assert query(16, 288, 128, 128, 8, logical_experts=256) == 96
+        assert query(8, 400, 128, 16, 6, logical_experts=384) == 16
+        assert query(8, 400, 128, 32, 6, logical_experts=384) == 32
+        assert query(8, 400, 128, 128, 6, logical_experts=384) == 64
+        # Floor clamp affects ECO only, never static plain/eplb, via env or kwarg.
+        with patch.dict(os.environ, {'GC_MOE_ECO_MIN_BLOCK_M': '32'}):
+            assert query(8, 400, 128, 16, 6, logical_experts=0) == 16
+            assert query(8, 400, 128, 16, 6, logical_experts=384) == 32
+        assert query(8, 400, 128, 16, 6, logical_experts=0, eco_min_block_m=64) == 16
+        assert query(8, 400, 128, 16, 6, logical_experts=384, eco_min_block_m=64) == 64
+        assert query(8, 400, 128, 16, 6, block_m=16, logical_experts=384, eco_min_block_m=64) == 16
+        # Overflow eligibility helper accounts for calibrated tiers and min_bm/bm_table overrides.
+        assert _can_overflow_lean_counts(288, 16, 256, 2048, 0, True, ())
+        assert not _can_overflow_lean_counts(288, 16, 256, 2048, 0, True, (), min_bm=192)
+        assert not _can_overflow_lean_counts(288, 16, 256, 2048, 0, True, ((1000.0, 192),))
+        assert not _can_overflow_lean_counts(288, 16, 256, 2048, 192, False, ())
+        # Invalid eco_min_block_m is rejected directly in block query and call validation.
+        try:
+            query(8, 400, 128, 16, 6, logical_experts=384, eco_min_block_m=24)
+        except ValueError as exc:
+            assert 'eco_min_block_m must be one of' in str(exc)
+        else:
+            raise AssertionError('accepted invalid eco_min_block_m')
+        # ECO-specific table overrides ECO without altering plain/eplb.
+        with patch.dict(os.environ, {'GC_MOE_ECO_BLOCK_M_TABLE': '100:16', 'GC_MOE_BLOCK_M_TABLE': '100:64'}):
+            assert parse_eco_block_m_table() == ((100.0, 16),)
+            assert query(8, 272, 128, 64, 8) == 64
+            assert query(8, 272, 128, 64, 8, eco=True) == 16
+        # Exercise direct _get_routed_block_m consistency against eco=True/logical_experts query.
+        assert query(8, 400, 128, 128, 6, logical_experts=384, eco_min_block_m=32) == 64
+
 
 def _check_ep16_plan_fusion() -> None:
     ranks, logical = 16, 256
@@ -226,6 +286,14 @@ def _check_cpu() -> None:
         assert 'multiples of 8' in str(exc)
     else:
         raise AssertionError('accepted an unaligned physical expert count')
+    phy_k64 = eco_rebalance_place(np.arange(1, 257) ** -0.4, 32, 320)
+    k_rep_k64 = int((np.bincount(phy_k64, minlength=256) > 1).sum())
+    assert 32 < k_rep_k64 <= 64, k_rep_k64
+    tbl_k64 = build_eco_tables(phy_k64, 32, 256)
+    assert tbl_k64['is_lean_ext'] and not tbl_k64['is_lean']
+    assert eco_lean_table_words(32, 320, 256) == (64, 192)
+    assert int(eco_section(phy_k64, 32, 256)[3]) == 0
+    _check_eco_meta(phy_k64, 32, 256)
     print('all ECO placement checks passed')
 
 
@@ -247,6 +315,8 @@ class _Case:
     check_balance: bool = False
     shared_weight_gran_k: int = 128
     all_routes_invalid: bool = False
+    eco_min_block_m: int = 0
+    routed_tokens_hint: int | None = None
     env: tuple[tuple[str, str], ...] = ()
 
 
@@ -292,6 +362,22 @@ def _read_plan_quotas(buffer) -> np.ndarray:
     epoch = int(ready.item()) - 1
     assert epoch >= 0, 'online planner did not publish a quota table'
     return banks[epoch & 1].cpu().numpy()
+
+
+def _read_plan_quotas_and_starts(buffer) -> tuple[np.ndarray, np.ndarray]:
+    signals = buffer.buffer.view(torch.int32)
+    base = buffer.layout.eco_base
+    ready = signals[(base + ECO_SIGNAL_OFFSETS['eco_plan_ready']) // 4]
+    epoch = int(ready.item()) - 1
+    assert epoch >= 0, 'online planner did not publish a quota table'
+    physical = buffer.num_experts
+    quota = (base + ECO_SIGNAL_OFFSETS['eco_quota']) // 4
+    quota_start = (base + ECO_SIGNAL_OFFSETS['eco_quota_start']) // 4
+    bank = epoch & 1 if 2 * physical <= 2048 else 0
+    return (
+        signals[quota + bank * physical:quota + (bank + 1) * physical].cpu().numpy(),
+        signals[quota_start + bank * physical:quota_start + (bank + 1) * physical].cpu().numpy(),
+    )
 
 
 def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) -> None:
@@ -382,16 +468,28 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
         dist.all_reduce(max_diff, op=dist.ReduceOp.MAX)
         assert max_diff.item() == 0, (case, max_diff.item())
         if check_counts:
-            quotas = _read_plan_quotas(eco)
-            q_tensor = torch.from_numpy(quotas.astype(np.int64, copy=False)).to(device)
-            q_min = q_tensor.clone()
-            q_max = q_tensor.clone()
-            dist.all_reduce(q_min, op=dist.ReduceOp.MIN)
-            dist.all_reduce(q_max, op=dist.ReduceOp.MAX)
-            assert torch.equal(q_min, q_max), (case, rank, quotas, q_min.cpu().numpy(), q_max.cpu().numpy())
+            quotas, starts = _read_plan_quotas_and_starts(eco)
+            for name, arr in (('quotas', quotas), ('starts', starts)):
+                arr_tensor = torch.from_numpy(arr.astype(np.int64, copy=False)).to(device)
+                arr_min = arr_tensor.clone()
+                arr_max = arr_tensor.clone()
+                dist.all_reduce(arr_min, op=dist.ReduceOp.MIN)
+                dist.all_reduce(arr_max, op=dist.ReduceOp.MAX)
+                assert torch.equal(arr_min, arr_max), (
+                    case, name, rank, arr, arr_min.cpu().numpy(), arr_max.cpu().numpy())
             totals = np.zeros(e, dtype=np.int64)
             np.add.at(totals, placement, quotas)
-            assert np.all(quotas >= 0) and np.array_equal(totals, expected_counts), (case, totals, expected_counts)
+            assert np.all(quotas >= 0) and np.all(starts >= 0) and np.array_equal(totals, expected_counts), (
+                case, totals, expected_counts)
+            assert np.all(starts[quotas == 0] == 0), (case, quotas, starts)
+            for exp in range(e):
+                slots = np.flatnonzero((placement == exp) & (quotas > 0))
+                pairs = sorted((int(starts[slot]), int(quotas[slot]), int(slot)) for slot in slots)
+                cur = 0
+                for start, quota, _ in pairs:
+                    assert start == cur, (case, exp, pairs, expected_counts[exp])
+                    cur += quota
+                assert cur == int(expected_counts[exp]), (case, exp, pairs, expected_counts[exp])
             if case.check_balance:
                 copies = quotas[placement == 0]
                 assert copies.size > 1 and copies.min() > 0, (case, copies)
@@ -429,7 +527,13 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
             ctx_mgr = patch.dict(os.environ, env_patch) if env_patch else nullcontext()
             with ctx_mgr:
                 def launch():
-                    gc_moe.fp8_fp4_gc_moe_eco(out, *eco_weights, eco, block_m=case.block_m, **eco_kwargs)
+                    extra_call = {}
+                    if not case.eplb:
+                        if case.eco_min_block_m:
+                            extra_call['eco_min_block_m'] = case.eco_min_block_m
+                        if case.routed_tokens_hint is not None:
+                            extra_call['routed_tokens_hint'] = case.routed_tokens_hint
+                    gc_moe.fp8_fp4_gc_moe_eco(out, *eco_weights, eco, block_m=case.block_m, **eco_kwargs, **extra_call)
 
                 launch()
                 check(placement)
@@ -641,6 +745,9 @@ def _routed_cases(ranks: int) -> tuple[_Case, ...]:
               env=(('GC_MOE_BLOCK_M_TABLE', '5:16,100000:96'),)),
         _Case((0,) * (ranks - 1) + (65,)),
         _Case(129, topk=1, logical=64, physical=96, hot=129, check_balance=True),
+        _Case((0, 16, 32, 64) * (ranks // 4), block_m=0, routed_tokens_hint=32, eco_min_block_m=32),
+        _Case((0, 16, 32, 64) * (ranks // 4), logical=64, physical=96, block_m=0,
+              env=(('GC_MOE_ECO_DYN_CM', '1'),)),
         _Case(33, topk=8, hidden=6144, intermediate=2048, logical=256, physical=288, block_m=0),
         _Case(33, topk=6, hidden=5120, intermediate=2304, logical=384, physical=416, block_m=0),
     )

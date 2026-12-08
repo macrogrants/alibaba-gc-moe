@@ -15,6 +15,16 @@ ECO_META_UNIT_OFFSET = 15
 ECO_META_UNIT_FLAG = 2
 
 
+def eco_lean_table_words(num_ranks: int, num_physical: int, num_logical: int) -> tuple[int, int]:
+    """Return `(lean_k_cap, lean_words)` shared by dispatch metadata, Role 1, and EcoPlanKernel."""
+    max_g = max(0, int(num_physical) - int(num_logical))
+    max_k = min(max_g, int(num_logical)) if max_g > 0 else 1
+    if int(num_ranks) <= 32:
+        k_cap = 64 if max_k > 32 else 32
+        return k_cap, 2 * k_cap + 64
+    return 32, 224
+
+
 def validate_eco_geometry(num_logical: int, num_physical: int, num_ranks: int) -> None:
     if (not 1 <= num_ranks <= 64 or num_physical % num_ranks or num_physical % 8 or
             not 0 < num_logical < num_physical or num_logical % 8 or
@@ -139,8 +149,8 @@ def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
     """Deterministic two-phase LPT + co-placement-aware Gale-Ryser + intra-node affinity (`ro`) placement.
 
     When `lean_cap=True` (default), enforces the closed-form register-fast-path (`ECO_LEAN`) bound
-    (`<= 32` replicated experts and `<= 4` replica slots/rank whenever `P - E < 4 * R`); when `lean_cap=False`
-    or `P - E >= 4 * R`, any resulting replica geometry runs at Lean speed via the Universal CSR-Bitmask path.
+    (`<= 32` or `<= 64` for `R <= 32` replicated experts and `<= 4` replica slots/rank whenever `P - E < 4 * R`);
+    when `lean_cap=False` or `P - E >= 4 * R`, any resulting replica geometry runs via Universal CSR-Bitmask.
     """
     w = np.asarray(weights, dtype=np.float64).ravel()
     E = int(w.size)
@@ -155,7 +165,8 @@ def eco_rebalance_place(weights: np.ndarray, num_ranks: int, num_physical: int,
     if extra == 0:
         return np.arange(E, dtype=np.int64)
     # Closed-form `ECO_LEAN` invariant when `lean_cap=True` and `P - E < 4 * R`; unconstrained otherwise.
-    k_max = (min(32, 4 * R - extra) if extra < 4 * R else extra) if lean_cap else extra
+    k_lean_lim = 64 if R <= 32 else 32
+    k_max = (min(k_lean_lim, 4 * R - extra) if extra < 4 * R else extra) if lean_cap else extra
 
     # Step 1: Cardinality-bounded greedy waterfill replication (`max w[e] / copies[e]`).
     copies = np.ones(E, dtype=np.int64)
@@ -293,8 +304,15 @@ def build_eco_tables(phy, num_ranks: int, num_logical: int) -> dict:
         rank_n_rep[r] = np.uint32(rep_cnt)
 
     rep_es_raw = sorted([e for e in range(E) if ecnt[e] >= 2], key=lambda e: (int(ecnt[e]), int(act[e][0])))
+    k_lean_lim = 64 if R <= 32 else 32
     is_lean = (
         R <= 64 and S >= 4 and 0 < len(rep_es_raw) <= 32 and n_passive == 0 and
+        all(all(bool(is_fixed[r * S + loc]) for loc in range(n_fix[r])) and (S - n_fix[r]) <= 4
+            for r in range(R)) and
+        all((s % S) >= S - 4 for e in rep_es_raw for s in act[e])
+    )
+    is_lean_ext = (
+        R <= 64 and S >= 4 and 0 < len(rep_es_raw) <= k_lean_lim and n_passive == 0 and
         all(all(bool(is_fixed[r * S + loc]) for loc in range(n_fix[r])) and (S - n_fix[r]) <= 4
             for r in range(R)) and
         all((s % S) >= S - 4 for e in rep_es_raw for s in act[e])
@@ -302,7 +320,7 @@ def build_eco_tables(phy, num_ranks: int, num_logical: int) -> dict:
 
     rmask_py = {e: sum(1 << (s // S) for s in act[e]) for e in rep_es_raw}
     if len(rep_es_raw) <= 256:
-        wave_w = 6 if (is_lean and R <= 32) else 8
+        wave_w = 6 if (is_lean_ext and R <= 32) else 8
         rem_es = list(rep_es_raw)
         rep_es: list[int] = []
         while rem_es:
@@ -345,6 +363,24 @@ def build_eco_tables(phy, num_ranks: int, num_logical: int) -> dict:
         lean_tail_pk = (lean_tail[:, 0] | (lean_tail[:, 1] << 8) |
                         (lean_tail[:, 2] << 16) | (lean_tail[:, 3] << 24)).astype(np.uint32)
         lean_words = np.concatenate([lean_e, lean_rmask, lean_tail_pk, lean_rdeg])
+
+    lean_k64_words = np.zeros(192, dtype=np.uint32)
+    if is_lean_ext and R <= 32:
+        k64_e = np.zeros(64, dtype=np.uint32)
+        k64_tail = np.full((32, 4), 0xFF, dtype=np.uint32)
+        k64_rdeg = np.zeros(32, dtype=np.uint32)
+        k64_rmask = np.zeros(64, dtype=np.uint32)
+        for i, e in enumerate(rep_es):
+            k64_e[i] = np.uint32(e)
+            rm = rmask_py[e]
+            k64_rmask[i] = np.uint32(rm & 0xFFFFFFFF)
+            for s in act[e]:
+                r, loc = s // S, s % S
+                k64_tail[r, loc - (S - 4)] = np.uint32(i)
+                k64_rdeg[r] += 1
+        k64_tail_pk = (k64_tail[:, 0] | (k64_tail[:, 1] << 8) |
+                       (k64_tail[:, 2] << 16) | (k64_tail[:, 3] << 24)).astype(np.uint32)
+        lean_k64_words = np.concatenate([k64_e, k64_rmask, k64_tail_pk, k64_rdeg])
 
     max_g = P - E if P > E else 0
     max_k = min(max_g, E) if max_g > 0 else 1
@@ -408,9 +444,11 @@ def build_eco_tables(phy, num_ranks: int, num_logical: int) -> dict:
         rank_n_rep=rank_n_rep,
         rank_rep_pack=rank_rep_pack,
         is_lean=is_lean,
+        is_lean_ext=is_lean_ext,
         K_rep=K_rep,
         U_rep=U_rep,
         lean_words=lean_words.view(np.int32),
+        lean_k64_words=lean_k64_words.view(np.int32),
         csr_words=csr_words.view(np.int32),
     )
 

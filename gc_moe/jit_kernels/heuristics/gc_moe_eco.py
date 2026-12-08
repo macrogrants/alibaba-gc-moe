@@ -52,10 +52,54 @@ def parse_block_m_table(table: str | None = None) -> tuple[tuple[float, int], ..
     return tuple(entries)
 
 
-def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_topk: int) -> int:
+def parse_eco_block_m_table(table: str | None = None) -> tuple[tuple[float, int], ...]:
+    """Parse ``GC_MOE_ECO_BLOCK_M_TABLE`` if set, else fall back to ``GC_MOE_BLOCK_M_TABLE``."""
+    raw = os.environ.get('GC_MOE_ECO_BLOCK_M_TABLE', '') if table is None else table
+    if raw.strip():
+        return parse_block_m_table(raw)
+    return parse_block_m_table()
+
+
+def _get_routed_block_m(num_ranks: int, num_experts: int, num_tokens: int, num_topk: int,
+                        *, eco: bool = False) -> int:
     # The C++ selector rounds each arithmetic operation to float32.
     expected = _f32(_f32(_f32(_f32(num_tokens) * _f32(num_ranks))
                                 * _f32(num_topk)) / _f32(num_experts))
+    if eco:
+        # Calibrated SM100 online-ECO thresholds: keep weight reloads low without inflating covered rows.
+        if expected <= 2.5:
+            block_m = 16
+        elif expected <= 8.0:
+            block_m = 32
+        elif expected <= 29.0:
+            block_m = 64
+        elif expected <= 96.0:
+            block_m = 96
+        else:
+            covered = expected
+            num_blocks = ceil(_f32(covered / 240))
+            if num_blocks == 1 and covered > 192 and num_experts // num_ranks < 14:
+                num_blocks = 2
+            for candidate in (64, 96, 128, 192, 240):
+                block_m = candidate
+                if _f32(num_blocks * candidate) >= covered:
+                    break
+            legacy_rows = _f32(num_blocks * block_m)
+            for candidate in (96, 128, 192):
+                if candidate >= block_m:
+                    break
+                candidate_blocks = ceil(_f32(covered / candidate))
+                if candidate_blocks - num_blocks > 1:
+                    continue
+                rows = _f32(candidate_blocks * candidate)
+                if _f32(rows + candidate) <= legacy_rows:
+                    block_m = candidate
+                    break
+        for limit, candidate in parse_eco_block_m_table():
+            if expected <= limit:
+                return candidate
+        return block_m
+
     covered = _f32(expected + _f32(sqrt(expected)))
     block_m = 16 if expected <= 10 else 32
     if expected > 24:
@@ -107,22 +151,35 @@ def get_block_m_for_gc_moe_eco(
     shared_single_wave: bool | None = None,
     compute_sms: int = 0,
     logical_experts: int = 0,
+    eco: bool = False,
+    eco_min_block_m: int = 0,
 ) -> int:
     """Return the routed M tile, or the shared-expert M tile with ``shared=True``.
 
-    Routed selection uses ``block_m``, then ``GC_MOE_BLOCK_M``, then the
-    automatic selector. Pass the model dimensions and shared expert count
-    when using single-wave shared selection.
+    Routed selection uses ``block_m``, then ``GC_MOE_BLOCK_M``, then
+    ``GC_MOE_ECO_BLOCK_M_TABLE`` / ``GC_MOE_BLOCK_M_TABLE``, then the automatic
+    selector (using calibrated online-ECO thresholds when ``eco=True`` or
+    ``logical_experts > 0``, floored by ``eco_min_block_m`` or
+    ``GC_MOE_ECO_MIN_BLOCK_M``). All ranks must match on nonzero ``block_m``,
+    ``eco_min_block_m``, and table overrides. Pass the model dimensions and shared
+    expert count when using single-wave shared selection.
     """
     if (num_ranks <= 0 or num_experts <= 0 or num_experts % num_ranks or
             num_tokens < 0 or num_tokens > num_max_tokens_per_rank or
             num_topk <= 0 or num_topk > 32 or mma_type not in ('fp8xfp4', 'fp8xfp8', 'bf16xbf16')):
         raise ValueError('invalid GC MoE block query')
+    is_eco = bool(eco or logical_experts > 0)
     routed_bm = block_m or int(os.environ.get('GC_MOE_BLOCK_M', '0') or 0)
     if not routed_bm:
         eff_experts = (min(num_experts, logical_experts + 2 * num_ranks)
                        if logical_experts > 0 else num_experts)
-        routed_bm = _get_routed_block_m(num_ranks, eff_experts, num_tokens, num_topk)
+        routed_bm = _get_routed_block_m(num_ranks, eff_experts, num_tokens, num_topk, eco=is_eco)
+        if is_eco and not parse_eco_block_m_table():
+            min_bm = eco_min_block_m or int(os.environ.get('GC_MOE_ECO_MIN_BLOCK_M', '0') or 0)
+            if min_bm:
+                if min_bm not in BLOCK_M_CANDIDATES:
+                    raise ValueError(f'eco_min_block_m must be one of {BLOCK_M_CANDIDATES}')
+                routed_bm = max(routed_bm, min_bm)
     if routed_bm not in BLOCK_M_CANDIDATES:
         raise ValueError(f'block_m must be one of {BLOCK_M_CANDIDATES}')
     if not shared or num_shared_experts <= 0:
