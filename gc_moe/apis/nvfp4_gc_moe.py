@@ -36,7 +36,9 @@ def _check_weight(w: torch.Tensor, expected: tuple[int, ...], dtype: torch.dtype
         raise ValueError(f'{name} packed storage must be contiguous')
     if w.data_ptr() % 16:
         raise ValueError(f"{name} must be 16-byte aligned for TMA")
-    if any(w.stride(axis) * w.element_size() % 16 for axis in range(w.ndim - 1)):
+    # Tiled routed payloads use strides derived from their packed shape. A
+    # singleton axis of a contiguous view can have an arbitrary tensor stride.
+    if w.ndim not in (5, 6) and any(s * w.element_size() % 16 for s in w.stride()[:-1]):
         raise ValueError(f"{name} TMA strides must be 16-byte aligned")
 
 
@@ -90,9 +92,14 @@ def validate_call(y, l1_weights, l2_weights, sym_buffer,
         ('W2', l2_weights, h, i, (e,)),
     ):
         check_weight_tensors(weight, 3)
-        shape = (e,n//128,k//128,64,128) if weight[0].ndim == 5 else (e,k//128,n,64)
+        if weight[0].ndim == 6 and k % 256 == 0:
+            shape = (e, k // 256, n // 128, 2, 64, 128)
+        elif weight[0].ndim == 5:
+            shape = (e, n // 128, k // 128, 64, 128)
+        else:
+            shape = (e, k // 128, n, 64)
         _check_weight(weight[0], shape, torch.int8, name)
-        # Encoded SF records are independent of the 4D or 5D payload layout.
+        # Encoded SF records are independent of the payload layout.
         if weight[1].ndim == 4:
             paired = weight[1].size(-1) == ROUTED_SCALE_PAIR_RECORD_BYTES
             sf_shape = ((e, n // 128, k // 128, ROUTED_SCALE_PAIR_RECORD_BYTES) if paired else

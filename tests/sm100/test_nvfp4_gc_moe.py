@@ -164,6 +164,19 @@ def test_block_m_query_with_shared(monkeypatch):
     assert gc_moe.get_block_m_for_gc_moe_nvfp4(8, 128, 256, 64, 4) == (96, 32)
 
 
+def test_tiled_fp4_descriptor_with_one_local_expert():
+    from gc_moe.jit_kernels.impls.sm100_nvfp4_nvfp4_gc_moe import _packed_fp4_weights_desc
+
+    for tile_shape in ((4, 6), (3, 4, 2)):
+        payload = torch.empty((1, *tile_shape, 64, 128), dtype=torch.int8)
+        for expert_stride in (0, 1, 8192, payload.stride(0)):
+            weights = payload.as_strided(payload.shape, (expert_stride, *payload.stride()[1:]))
+            assert weights.is_contiguous()
+            desc = _packed_fp4_weights_desc(weights, 128)
+            assert desc.dims == (128, 64, 24, 1)
+            assert desc.strides_bytes == (128, 8192, 24 * 8192)
+
+
 def test_dispatch_launch_order():
     from gc_moe.runtime.nvfp4_gc_moe import uses_dispatch_launch_order
 
@@ -740,16 +753,44 @@ def check_empty_rank_hot_experts(pair, device):
             raise AssertionError(f'bad skewed replay at step {step}: {agreement}')
 
 
+def _routed_schedule_cases(m, local_experts, ring_blocks, total_rows, threshold_blocks):
+    cases = []
+    if local_experts >= 3 and total_rows >= 7 * m + 1 and ring_blocks >= 8:
+        mixed = (m, 2 * m, 3 * m - 1)
+        cases.extend((counts, None) for counts in (mixed, (7 * m,), (7 * m + 1,), (7 * m,), mixed))
+    if 2 <= threshold_blocks <= min(local_experts, ring_blocks, total_rows):
+        # Each expert contributes one M tile, so the replay crosses two W1
+        # waves in row-major order while keeping a full W1 warmup.
+        rows_per_expert = min(m, total_rows // threshold_blocks)
+        below = (rows_per_expert,) * (threshold_blocks - 1)
+        at = (rows_per_expert,) * threshold_blocks
+        cases.extend(((below, False), (at, True), (below, False), (at, True)))
+    return cases
+
+
+def test_routed_schedule_cases_with_small_capacity():
+    cases = _routed_schedule_cases(m=64, local_experts=32, ring_blocks=120,
+                                   total_rows=8 * 32, threshold_blocks=7)
+    assert cases == [((36,) * 6, False), ((36,) * 7, True)] * 2
+
+
 def check_routed_schedule_replay(pair, device):
-    from gc_moe.layout.nvfp4_gc_moe import SIGNAL_OFFSETS
+    from gc_moe.jit_kernels.heuristics.nvfp4_gc_moe import BLOCK_N
+    from gc_moe.layout.nvfp4_gc_moe import SIGNAL_OFFSETS, ceil_div
+    from gc_moe.runtime.nvfp4_gc_moe import get_context
 
     tokens = pair.args.num_max_tokens_per_rank
     buf = pair.gc
     m, _ = gc_moe.get_block_m_for_gc_moe_nvfp4(
         pair.world, buf.num_experts, tokens, tokens, buf.num_topk,
         intermediate_hidden=buf.intermediate_hidden, num_shared_experts=buf.num_shared_experts)
-    if (pair.local_experts < 3 or pair.world * tokens < 7 * m + 1
-            or pair.gc.layout.ring_tokens < 8 * m):
+    context = get_context(num_ranks=pair.world, projection_shape=(buf.hidden, buf.intermediate_hidden))
+    l1_clusters = buf.intermediate_hidden // BLOCK_N
+    two_wave_tasks = context.compute_sms  # Two waves of two-CTA clusters.
+    threshold_blocks = ceil_div(two_wave_tasks, l1_clusters)
+    cases = _routed_schedule_cases(m, pair.local_experts, buf.layout.ring_tokens // m,
+                                   pair.world * tokens, threshold_blocks)
+    if not cases:
         return None
 
     pair.stage(tokens, masked=False)
@@ -759,10 +800,9 @@ def check_routed_schedule_replay(pair, device):
     global_rows = pair.rank * tokens + torch.arange(tokens, device=device)
     local_counts = torch.zeros_like(stats)
     ready = pair.gc.buffer.view(torch.int32)[SIGNAL_OFFSETS['routed_count_ready'] // 4]
-    patterns = ((m, 2 * m, 3 * m - 1), (7 * m,), (7 * m + 1,), (7 * m,), (m, 2 * m, 3 * m - 1))
     result = []
     graph = None
-    for counts in patterns:
+    for counts, claim_w1_first in cases:
         ids = torch.full_like(pair.gc.topk_idx[:tokens], -1)
         start = 0
         for expert, count in enumerate(counts):
@@ -784,10 +824,18 @@ def check_routed_schedule_replay(pair, device):
             local_counts[:len(counts)] = torch.tensor(counts, device=device, dtype=stats.dtype)
         expected_blocks = sum(blocks) if pair.rank == 0 else 0
         correct = ((stats == local_counts).all() & (ready == expected_blocks)).int()
+        row = dict(expert_blocks=blocks, routed_m=m, **metrics)
+        if pair.rank == 0 and claim_w1_first is not None:
+            # Only rank 0 owns the routed experts in these inputs.
+            w1_tasks = int(ready.item()) * l1_clusters
+            correct &= int((w1_tasks >= two_wave_tasks) == claim_w1_first)
+            row.update(w1_tasks=w1_tasks, two_wave_tasks=two_wave_tasks,
+                       expected_claim_w1_first=claim_w1_first)
         dist.all_reduce(correct, op=dist.ReduceOp.MIN)
         if not correct.item() or not gc_mega_agree(metrics, pair.args):
-            raise AssertionError(f'routed replay failed for M={m}, blocks={blocks}: {metrics}')
-        result.append(dict(expert_blocks=blocks, routed_m=m, stats=True, **metrics))
+            raise AssertionError(f'routed replay failed for M={m}, blocks={blocks}: {row}')
+        row['stats'] = True
+        result.append(row)
     return result
 
 

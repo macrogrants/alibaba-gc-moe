@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
-from math import inf
+from math import inf, prod
 import os
 from pathlib import Path
 import re
@@ -88,10 +88,13 @@ class GCTmaPlan:
 
 
 def _packed_fp4_weights_desc(tensor, block_n):
-    if tensor.ndim == 5:
-        e, nt, kt, rows, width = tensor.shape
-        return TmaDescriptorSpec(tensor.data_ptr(), torch.uint8, (width,rows,nt*kt,e),
-                                 (width,8192,nt*kt*8192),(width,rows,1,1),0)
+    if tensor.ndim in (5, 6):
+        rows, width = tensor.shape[-2:]
+        tile_bytes = rows * width
+        # A singleton expert axis can have any stride in a contiguous tensor.
+        tiles = prod(tensor.shape[1:-2])
+        return TmaDescriptorSpec(tensor.data_ptr(), torch.uint8, (width, rows, tiles, tensor.size(0)),
+                                 (width, tile_bytes, tiles * tile_bytes), (width, rows, 1, 1), 0)
     # The expert axis carries a 64-bit byte stride. K128 is 64 packed bytes.
     experts, kb, rows, segment = tensor.shape
     return TmaDescriptorSpec(
@@ -102,7 +105,7 @@ def _packed_fp4_weights_desc(tensor, block_n):
 
 def build_gc_tma_plan(config, sym_buffer, l1_weights, l2_weights,
                       shared_l1_weights=None, shared_l2_weights=None,
-                      shared_weight_gran_k: int = 32) -> GCTmaPlan:
+                      shared_weight_gran_k: int = 32, *, shared_only: bool = False) -> GCTmaPlan:
     """Describe routed K16 scales, shared K32 activation scales and K32 or 128x128 shared weight scales."""
     routed_k, bn = config.block_k, config.block_n
     atom_k = shared_k = 128
@@ -143,7 +146,7 @@ def build_gc_tma_plan(config, sym_buffer, l1_weights, l2_weights,
         _packed_fp4_weights_desc(l2_weights[0], bn),
         scales(l2_weights[1], h, i, bn, 16, local, routed_k),
     )
-    if shared_count:
+    if shared_only and shared_count:
         shared_l1_sf = sym_buffer.shared_l1_acts_sf
 
         def shared_w_maps(weights, n, k):
@@ -169,8 +172,16 @@ def build_gc_tma_plan(config, sym_buffer, l1_weights, l2_weights,
                    shared_i, sf_m, 32, 1, shared_k),
             *shared_w_maps(shared_l2_weights, h, shared_i),
         )
+    elif not shared_only and config.compact_load_m < config.load_m:
+        # Routed MMA uses shared input slots 9 and 14 for compact activation
+        # boxes. The other unused slots reuse valid routed descriptors.
+        shared = (
+            acts(l1, h // 2, ring, atom_k // 2, config.compact_load_m, 64),
+            *routed[1:5],
+            acts(l2, i // 2, ring, atom_k // 2, config.compact_load_m, 64),
+            *routed[6:],
+        )
     else:
-        # Supply routed maps in unused shared positions.
         shared = routed
     return GCTmaPlan(*routed, *shared)
 
@@ -650,7 +661,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                             shared_l2_weights, config.shared_weight_gran_k)
                 maps = _encode_tma_plan(build_gc_tma_plan(role_configs[2], *tma_args), map_count)
                 dense_maps = (_encode_tma_plan(
-                    build_gc_tma_plan(role_configs[4], *tma_args), map_count)
+                    build_gc_tma_plan(role_configs[4], *tma_args, shared_only=True), map_count)
                     if split_shared else b'')
                 role_kernels = []
                 for role in roles:
@@ -674,7 +685,8 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         activation_oai=config.oai,
                         has_stats=stats is not None,
                         nvlink_timeout_secs=nvlink_timeout_secs,
-                        tiled_w1=l1_weights[0].ndim == 5, tiled_w2=l2_weights[0].ndim == 5,
+                        weight_layout_w1=l1_weights[0].ndim - 4,
+                        weight_layout_w2=l2_weights[0].ndim - 4,
                         paired_sf_w1=l1_weights[1].ndim == 4 and
                         l1_weights[1].size(-1) == ROUTED_SCALE_PAIR_RECORD_BYTES,
                         paired_sf_w2=l2_weights[1].ndim == 4 and
@@ -684,6 +696,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                         routed_input_row=layout.routed_input_row,
                         shared_only=role == 4,
                         reuse_routed_weights=role == 2 and reuse_routed_weights,
+                        primary_ctx_roles=context.primary_ctx_roles,
                         dispatch_launch_order=uses_dispatch_launch_order(
                             context.primary_ctx_roles, role, on_dispatch))
                     role_kernels.append(role_kernel)

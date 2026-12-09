@@ -149,7 +149,7 @@ def _get_shared_block_m(tokens: int) -> int:
 
 def get_shared_compute_plan(tokens: int, shared_m: int, hidden: int, intermediate: int,
                             dispatch_sms: int, compute_sms: int) -> tuple[int, bool]:
-    """Dense shared plan: a shared-only role grid capped at one full N wave."""
+    """Choose the shared-only grid from its M and N tile counts."""
     context = os.getenv('GC_MOE_NVFP4_SHARED_CONTEXT', 'compute')
     if context not in ('compute', 'dispatch'):
         raise ValueError('expected compute or dispatch for the shared GEMM context')
@@ -157,9 +157,12 @@ def get_shared_compute_plan(tokens: int, shared_m: int, hidden: int, intermediat
     partition = dispatch_sms if on_dispatch else compute_sms
     n_clusters = max(ceil_div(2 * intermediate, 2 * BLOCK_N), ceil_div(hidden, 2 * BLOCK_N))
     num_blocks = ceil_div(tokens, shared_m)
-    # The grid is static per shape: every N cluster of the dense projection
-    # owns a column strip regardless of the token count.
-    grid_limit = int(os.getenv('GC_MOE_NVFP4_SHARED_SMS', str(2 * n_clusters)))
+    # Allow more shared clusters on the compute partition for multiple M
+    # tiles, while leaving room for routed work.
+    grid_default = 2 * n_clusters
+    if not on_dispatch and num_blocks > 1:
+        grid_default = max(grid_default, min(3 * n_clusters, partition - 2 * n_clusters))
+    grid_limit = int(os.getenv('GC_MOE_NVFP4_SHARED_SMS', str(grid_default)))
     if grid_limit < 2:
         raise ValueError('shared GEMM needs a two-CTA cluster')
     grid = min(partition // 2, grid_limit // 2, num_blocks * n_clusters) * 2
@@ -251,6 +254,10 @@ class RoleConfig:
     routing_warps: int
     pull_bytes: int
     shared_layout: SharedStorageLayout
+
+    @property
+    def compact_load_m(self) -> int:
+        return min(self.load_m, 16)
 
 
 @lru_cache(maxsize=256)

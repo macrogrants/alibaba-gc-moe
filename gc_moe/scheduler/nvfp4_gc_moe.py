@@ -265,10 +265,9 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
         lane_has_single_tile = lane_has_single_tile | (
             (count > Uint32(0)) & (count <= Uint32(block_m)))
     cute.arch.sync_warp()
-    # Match GCMoEScheduler::get_gc_num_l1_warmup_waves and
-    # get_next_task for one locality domain: enough L1 work is
-    # issued before the first L2 wave, then one L1 follows each
-    # successful L2 claim until the L1 queue is exhausted.
+    # Start with the single-domain W1 warmup used by GCMoEScheduler.
+    # Interleaved scheduling then claims one W1 tile per W2 tile. The
+    # full-W1 path below drains the W1 ticket queue before claiming W2.
     num_clusters = compute_sms // 2
     first_l2_m_blocks = (num_clusters + l2_clusters - 1) // l2_clusters
     first_l2_warmup = (first_l2_m_blocks * l1_clusters +
@@ -327,14 +326,21 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
     expert_blocks = Uint32(0)
     valid_m = Uint32(0)
     l1_done = Uint32(0xffffffff)
+    num_l1_tasks = routed_m_blocks * Uint32(l1_clusters)
+    # Let resident clusters claim the entire W1 queue before entering W2.
+    # Each cluster queues its claimed W1 tiles ahead of its W2 tiles.
+    claim_w1_first = (not columns_first and routed_m_blocks <= Uint32(ring_blocks) and
+                      num_l1_tasks >= Uint32(2 * num_clusters) and
+                      l1_warmup == (num_l1_tasks + Uint32(num_clusters - 1)) // Uint32(num_clusters))
     while scheduling:
         wait_task_slot(empty, iteration)
         fetching = True
         while fetching:
-            if l1_warmup != l1_done and l1_warmup > 0:
-                l1_warmup -= Uint32(1)
+            if l1_warmup != l1_done and (claim_w1_first or l1_warmup > 0):
+                if not claim_w1_first:
+                    l1_warmup -= Uint32(1)
                 task_idx = claim_task(l1_count_ptr, Int32(lane))
-                if task_idx >= routed_m_blocks * l1_clusters:
+                if task_idx >= num_l1_tasks:
                     l1_warmup = l1_done
                 else:
                     pool_block = task_idx // l1_clusters
@@ -371,9 +377,12 @@ def schedule_tasks(task: cute.Pointer, full: cute.Pointer, empty: cute.Pointer,
                                 expert_counts, pool_block, Uint32(lane),
                                 local_experts, block_m)
                         cached_block = pool_block
-                    required_l1 = (pool_block + 1) * l1_clusters
-                    while ld_volatile_u32(l1_count_ptr) < required_l1:
-                        pass
+                    if not claim_w1_first:
+                        required_l1 = (pool_block + 1) * l1_clusters
+                        while ld_volatile_u32(l1_count_ptr) < required_l1:
+                            pass
+                    # If all W1 tickets have already been claimed, W2 can
+                    # enter the queue and wait for each K tile to become ready.
                     publish_iteration(task, full, iteration, Int32(lane),
                                       Uint32(GCBlockPhase.Linear2), local_expert,
                                       Uint32(1) if stream_weights else expert_blocks,

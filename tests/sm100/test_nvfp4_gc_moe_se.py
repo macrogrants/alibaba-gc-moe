@@ -99,7 +99,12 @@ def check_shared_intermediate_128(device):
                 assert shared_w[1][1].numel() == 2
             expected = (32 * x * (1 + 0.5 * x) * down).to(torch.bfloat16)
 
-            weights = ((*routed_w[0][:2], routed_w[0][2].clone()), routed_w[1])
+            payload, scale, global_scale = routed_w[0]
+            if recipe[2] == 32:
+                # With one K256 pair the bytes are also in legacy 5D tile order.
+                payload = payload.view(1, 2 * i // 128, h // 128, 64, 128)
+            payload = payload.as_strided(payload.shape, (1, *payload.stride()[1:]))
+            weights = ((payload, scale, global_scale.clone()), routed_w[1])
             scale_refs.append(ref(weights[0][2]))
 
             def launch(y):

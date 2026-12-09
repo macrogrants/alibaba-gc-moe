@@ -186,16 +186,21 @@ def _prepare_weight(weight, *, routed, layer1, block_sf=False):
     if routed and cols % 128 == 0:
         experts = payload.size(0)
         n_tiles, k_tiles = rows // 128, cols // 64
-        repacked = torch.empty((experts, n_tiles, k_tiles, 64, 128),
+        # W1 groups the N tiles read at the same pair of K128 steps.
+        # W2 retains consecutive K tiles for each N tile.
+        tile_shape = (k_tiles // 2, n_tiles, 2) if layer1 else (n_tiles, k_tiles)
+        repacked = torch.empty((experts, *tile_shape, 64, 128),
                                device=device, dtype=payload.dtype)
         sectors = torch.arange(512, device=device)
         permutation = sectors ^ ((sectors >> 3) & 3)
         for expert, source in enumerate(payload.unbind()):
             if layer1:
                 source = _interleave_rows(source)
-            tiles = source.view(n_tiles, 128, k_tiles, 64).transpose(1, 2).contiguous()
-            torch.index_select(tiles.view(n_tiles, k_tiles, 512, 16), 2, permutation,
-                               out=repacked[expert].view(n_tiles, k_tiles, 512, 16))
+                tiles = source.view(n_tiles, 128, k_tiles // 2, 2, 64).permute(2, 0, 3, 1, 4)
+            else:
+                tiles = source.view(n_tiles, 128, k_tiles, 64).transpose(1, 2)
+            torch.index_select(tiles.contiguous().view(*tile_shape, 512, 16), -2, permutation,
+                               out=repacked[expert].view(*tile_shape, 512, 16))
     else:
         if routed and layer1:
             payload = _interleave_rows(payload)

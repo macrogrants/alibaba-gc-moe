@@ -253,6 +253,13 @@ class _ChildGraph:
                 edges = None
                 if binary.role == 3:
                     dependencies = list(nodes.values())
+                    if owner.primary_ctx_roles:
+                        # Finalize can initialize its private barriers while
+                        # the already-launched routed grid finishes.
+                        edges = [cu.CUgraphEdgeData() for _ in nodes]
+                        routed = edges[list(nodes).index(2)]
+                        routed.from_port = cu.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER
+                        routed.type = cu.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
                 elif binary.shared_on_dispatch:
                     dependencies = [nodes[1]]
                 elif uses_dispatch_launch_order(owner.primary_ctx_roles, binary.role, binary.shared_on_dispatch):

@@ -47,9 +47,10 @@ NVFP4 scheduling controls
   GC_MOE_NVFP4_SHARED_M        Separate node tile M: 16,32,64,128 (auto).
   GC_MOE_NVFP4_SHARED_CONTEXT  Green context for that node: compute (default)
                                or dispatch.
-  GC_MOE_NVFP4_SHARED_SMS      SM cap for that node (at least 2). Auto uses one
-                               full N wave of the dense projection. The grid
-                               uses CTA pairs.
+  GC_MOE_NVFP4_SHARED_SMS      SM cap for that node (at least 2). Auto starts
+                               with one N wave and can grow for multiple M
+                               tiles on the compute partition. The grid uses
+                               CTA pairs.
   GC_MOE_NVFP4_L2_POLICY       Four eviction hints in routed W, routed X,
                                shared W, shared X order. Each is F (evict first),
                                N (normal), or L (evict last). Unset selects auto.

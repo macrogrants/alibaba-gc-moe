@@ -257,7 +257,7 @@ def _load_nvfp4_tma_stage(activation_map: cute.Pointer, activation_sf_map: cute.
                          valid_m: Uint32, shape_k: Uint32, is_shared: Uint32,
                          cta_rank: Uint32, k128_atoms: Uint32, loader_warp: cutlass.Constexpr,
                          bm: cutlass.Constexpr, sf_m: cutlass.Constexpr,
-                         cache: Uint64,
+                         load_rows: Uint32, cache: Uint64, scale_cache: Uint64,
                          wide_routed: cutlass.Constexpr, encoded_addr: Uint64,
                          weight_n_tiles: Uint32, tiled_weight: Uint32, scale_record_bytes: Uint32,
                          block_sf: cutlass.Constexpr, block_sf_row: Uint64,
@@ -285,7 +285,7 @@ def _load_nvfp4_tma_stage(activation_map: cute.Pointer, activation_sf_map: cute.
             if cta_rank == Uint32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     full_bar, Uint32(2) * k128_atoms *
-                    (payload_k * Uint32(bm // 2) + sf_atoms * Uint32(sf_m * 4)))
+                    (payload_k * load_rows + sf_atoms * Uint32(sf_m * 4)))
             else:
                 cute.arch.mbarrier_arrive(full_bar, peer_cta_rank_in_cluster=0)
     else:
@@ -294,7 +294,10 @@ def _load_nvfp4_tma_stage(activation_map: cute.Pointer, activation_sf_map: cute.
         row, first_k = n_idx, k_block
         if tiled_weight != Uint32(0):
             row = Uint32(0)
-            first_k = n_block * (shape_k // Uint32(128)) + k_block
+            if tiled_weight == Uint32(2):
+                first_k = (k_block // Uint32(2) * weight_n_tiles + n_block) * Uint32(2) + k_block % Uint32(2)
+            else:
+                first_k = n_block * (shape_k // Uint32(128)) + k_block
         tma_sf = encoded_addr == Uint64(0)
         if cutlass.const_expr(block_sf):
             if is_shared != Uint32(0):
@@ -315,7 +318,7 @@ def _load_nvfp4_tma_stage(activation_map: cute.Pointer, activation_sf_map: cute.
                     cute.AddressSpace.gmem, assumed_align=16)
                 code_bytes = k128_atoms * scale_record_bytes
                 cute.arch.mbarrier_arrive_and_expect_tx(raw_bar, code_bytes)
-                bulk_g2s_1d(raw_stage, code_source, code_bytes, raw_bar, cache_hint=cache)
+                bulk_g2s_1d(raw_stage, code_source, code_bytes, raw_bar, cache_hint=scale_cache)
             else:
                 cute.arch.mbarrier_arrive(raw_bar)
             tile_g2s_2cta_4d(weight_smem, weight_map, full_bar,
@@ -425,8 +428,9 @@ class NVFP4GCMoERoleKernel:
                  routed_input_row: bool = False,
                  shared_only: bool = False,
                  reuse_routed_weights: bool = False,
+                 primary_ctx_roles: bool = False,
                  dispatch_launch_order: bool = False,
-                 tiled_w1: bool = False, tiled_w2: bool = False,
+                 weight_layout_w1: int = 0, weight_layout_w2: int = 0,
                  paired_sf_w1: bool = False, paired_sf_w2: bool = False):
         if role_config.role != role or role_config.block_m != block_m:
             raise ValueError('kernel role/block M differs from its host configuration')
@@ -447,6 +451,7 @@ class NVFP4GCMoERoleKernel:
         self.dispatch_sms = dispatch_sms
         self.compute_sms = compute_sms
         self.block_m = block_m
+        self.compact_load_m = role_config.compact_load_m
         self.num_tokens = num_tokens
         self.hidden = hidden
         self.intermediate = intermediate
@@ -465,13 +470,20 @@ class NVFP4GCMoERoleKernel:
         self.shared_only = shared_only
         self.reuse_routed_weights = reuse_routed_weights
         self.dispatch_launch_order = dispatch_launch_order
+        # Specialize routed grids with at most one expected MMA row group
+        # per expert. The loader checks each tile's actual row count.
+        self.keep_routed_w2_scale = (
+            role == 2 and not shared_only and
+            reuse_routed_weights and
+            num_tokens * topk <= local_experts * 16)
         self.shared_experts = 0 if role == 2 and not shared_only else shared_experts
         self.capacity = capacity
         self.finalize_output = finalize_output
+        self.private_combine_bars = finalize_output and (shared_experts > 0 or primary_ctx_roles)
         self.shared_weight_gran_k = shared_weight_gran_k
         self.math_stages = math_stages
         self.recv_timeout_cycles = nvlink_timeout_secs * 2_000_000_000
-        self.tiled_w1, self.tiled_w2 = tiled_w1, tiled_w2
+        self.weight_layout_w1, self.weight_layout_w2 = weight_layout_w1, weight_layout_w2
         self.paired_sf_w1, self.paired_sf_w2 = paired_sf_w1, paired_sf_w2
         # Block configuration and the shared C/D storage union.
         self.store_m_l1 = role_config.store_m_l1
@@ -773,9 +785,6 @@ class NVFP4GCMoERoleKernel:
             bar = combine_bars + epi_warp
             phase = Uint32(0)
             token_chunk = epi_warp * Uint32(self.finalize_sms) + block
-            if cutlass.const_expr(self.shared_experts > 0):
-                if token_chunk < num_tokens * Uint32(combine_chunks):
-                    _initialize_private_combine_bar(bar)
             while token_chunk < num_tokens * Uint32(combine_chunks):
                 token = token_chunk // Uint32(combine_chunks)
                 chunk = token_chunk % Uint32(combine_chunks)
@@ -1417,6 +1426,15 @@ class NVFP4GCMoERoleKernel:
                                 activation_sf_map = tensor_map_15.iterator
                                 weight_map = tensor_map_16.iterator
                                 weight_sf_map = tensor_map_17.iterator
+                        load_rows = Uint32(self.block_m // 2)
+                        if cutlass.const_expr(not self.shared_only and self.compact_load_m < self.block_m // 2):
+                            # Use the smaller TMA box when the aligned MMA rows fit.
+                            if valid_m <= Uint32(2 * self.compact_load_m):
+                                load_rows = Uint32(self.compact_load_m)
+                                if task_phase == Uint32(GCBlockPhase.Linear1):
+                                    activation_map = tensor_map_9.iterator
+                                else:
+                                    activation_map = tensor_map_14.iterator
                         # Keep this pair generic for the entire K loop.
                         # The conversion is full-warp, before elected TMA.
                         activation_map = generic_tensormap_ptr(activation_map)
@@ -1466,7 +1484,7 @@ class NVFP4GCMoERoleKernel:
                                 k_block, data_phase, block_idx, n_cluster * Uint32(2) + cta_rank,
                                 local_expert, valid_m, shape_k, is_shared, cta_rank, k128_atoms, 0,
                                 self.block_m, self.sf_block_m,
-                                stage_cache,
+                                load_rows, stage_cache, stage_cache,
                                 self.wide_routed, Uint64(0), Uint32(0), Uint32(0), Uint32(0),
                                 False, Uint64(0),
                                 raw_data + data_stage * Uint32(self.raw_stage_bytes), raw_bars + data_stage)
@@ -1550,14 +1568,20 @@ class NVFP4GCMoERoleKernel:
                                 encoded_addr = ld_peer_param_u64(peer_ptrs.iterator + W1_SF_PARAM_WORD)
                         weight_n_tiles = Uint32(task_words[task_stage * 8 + 6]) // Uint32(128)
                         tiled_weight = Uint32(0)
-                        if cutlass.const_expr(self.tiled_w1):
+                        if cutlass.const_expr(self.weight_layout_w1 != 0):
                             if task_phase == Uint32(GCBlockPhase.Linear1):
-                                tiled_weight = Uint32(1)
-                        if cutlass.const_expr(self.tiled_w2):
+                                tiled_weight = Uint32(self.weight_layout_w1)
+                        if cutlass.const_expr(self.weight_layout_w2 != 0):
                             if task_phase == Uint32(GCBlockPhase.Linear2):
-                                tiled_weight = Uint32(1)
+                                tiled_weight = Uint32(self.weight_layout_w2)
                         record_bytes = Uint32(ROUTED_SCALE_PAIR_RECORD_BYTES) \
                             if self._paired_weight_sf(task_phase) else Uint32(2 * ROUTED_SCALE_LEGACY_RECORD_BYTES)
+                        scale_cache = stage_cache
+                        if cutlass.const_expr(self.keep_routed_w2_scale):
+                            # Give encoded W2 scales priority for a single 16-row MMA group.
+                            if (task_phase == Uint32(GCBlockPhase.Linear2) and
+                                    valid_m <= Uint32(16) and stage_cache == Uint64(EVICT_FIRST)):
+                                scale_cache = Uint64(EVICT_LAST)
                         k128_atoms = _nvfp4_k128_atoms(is_shared, self.wide_routed)
                         k_block = Uint32(0)
                         while k_block < shape_k // Uint32(128):
@@ -1571,7 +1595,7 @@ class NVFP4GCMoERoleKernel:
                                 k_block, data_phase, block_idx, n_cluster * Uint32(2) + cta_rank,
                                 local_expert, valid_m, shape_k, is_shared, cta_rank, k128_atoms, 1,
                                 self.block_m, self.sf_block_m,
-                                stage_cache,
+                                Uint32(self.block_m // 2), stage_cache, scale_cache,
                                 self.wide_routed, encoded_addr, weight_n_tiles, tiled_weight, record_bytes,
                                 self.shared_experts > 0 and self.shared_weight_gran_k == 128, block_sf_row,
                                 raw_data + data_stage * Uint32(self.raw_stage_bytes), raw_bars + data_stage)
@@ -2186,8 +2210,9 @@ class NVFP4GCMoERoleKernel:
                 if physical_warp == 4:
                     tmem_free_2cta(tptr[0], Uint32(self.tmem_cols))
         else:
-            # Dispatch and every compute worker precede role 3. Finalization uses
-            # warp-owned barriers; legacy paths retain the whole-CTA join.
+            # In Primary Context, role 3 can initialize its warp-private barriers
+            # while routed compute finishes. Reading its outputs and publishing
+            # completion require the grid dependency wait below.
             combine_smem = cute.recast_ptr(signals.iterator, dtype=Uint8)
             combine_bars = cute.recast_ptr(signals.iterator, dtype=Uint64)
             if cutlass.const_expr(self.finalize_output):
@@ -2198,7 +2223,14 @@ class NVFP4GCMoERoleKernel:
                     combine_alloc.allocate(self.shared_layout.field_end, 1024), dtype=Uint8)
                 combine_bars = cute.recast_ptr(
                     combine_smem + self.shared_layout.combine_bars, dtype=Uint64)
-                if cutlass.const_expr(self.shared_experts > 0):
+                if cutlass.const_expr(self.private_combine_bars):
+                    if physical_warp >= 4:
+                        epi_warp = Uint32(physical_warp - 4)
+                        first_chunk = epi_warp * Uint32(self.finalize_sms) + Uint32(block)
+                        if first_chunk < num_tokens * Uint32(self.combine_chunks):
+                            _initialize_private_combine_bar(combine_bars + epi_warp)
+                    # All completion signals, cleanup, and output reads
+                    # still follow completion of every prerequisite role.
                     cute.arch.griddepcontrol_wait()
                 else:
                     self._initialize_shared_storage(
@@ -2207,7 +2239,7 @@ class NVFP4GCMoERoleKernel:
             # Each warp caches it independently; the footer advances recv_parity.
             ready_epoch = Uint64(ld_volatile_u32(
                 signals.iterator + SIGNAL_OFFSETS['role3_epoch'] // 4))
-            if cutlass.const_expr(not (self.finalize_output and self.shared_experts > 0)):
+            if cutlass.const_expr(not self.private_combine_bars):
                 sync_unaligned(FINALIZE_THREADS, 1)
             recv_off = SIGNAL_OFFSETS['expert_recv_count_sum'] // 4
             recv_ptr = signals.iterator + recv_off
