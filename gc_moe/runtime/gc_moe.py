@@ -244,11 +244,10 @@ class _ChildGraph:
                     _ok(cu.cuGraphKernelNodeSetAttribute(
                         node, cu.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, attr))
                 nodes.append(node)
-            self.instantiate()
-        except Exception:
+        except BaseException:
             try:
                 self.close()
-            except Exception:
+            except BaseException:
                 owner._failed_children.append(self)
                 owner._state = 'failed'
                 _pin_failed_pair(owner)
@@ -391,21 +390,28 @@ class GreenContextPair:
             common = _KernelArgs(arguments)
             args = (common, common, common)
         key = _child_key(binaries, args)
+        capturing = capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
         graph = self.graphs.get(key)
-        if graph is None:
+        cache_miss = graph is None
+        if cache_miss:
             graph = _ChildGraph(self, binaries, args)
-            try:
+        try:
+            if not capturing:
+                graph.instantiate()
+            if cache_miss:
                 self.graphs[key] = graph
-            except Exception:
-                try:
-                    graph.close()
-                except Exception:
+        except BaseException:
+            try:
+                graph.close()
+            except BaseException:
+                if cache_miss:
                     self._failed_children.append(graph)
-                    self._state = 'failed'
-                    _pin_failed_pair(self)
-                    raise
+                self._state = 'failed'
+                _pin_failed_pair(self)
                 raise
-        if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+            self.graphs.pop(key, None)
+            raise
+        if capturing:
             params = cu.CUgraphNodeParams()
             params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
             params.graph.graph = graph.graph
@@ -413,8 +419,7 @@ class GreenContextPair:
             _ok(cu.cuStreamUpdateCaptureDependencies(
                 stream, [child], None, 1,
                 cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
-        elif capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
-            graph.instantiate()
+        else:
             _ok(cu.cuGraphLaunch(graph.executable, stream))
 
     @_runtime_locked

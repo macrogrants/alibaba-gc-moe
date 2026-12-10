@@ -32,8 +32,6 @@ class _Prepared:
 
 _CACHE: dict[tuple, _Prepared] = {}
 _BINARY_CACHE: dict[tuple, tuple[RoleBinary, ...]] = {}
-# Encoded TensorMaps plus every tensor whose address they embed.
-_MAP_CACHE: dict[tuple, tuple] = {}
 
 
 def _compiler_identity(target: str) -> CompilerIdentity:
@@ -205,17 +203,14 @@ def _make_compact_weight_desc(payload):
 
 
 def _get_map_values(buffer, w1, w2, tile_n, compact_w, shared_weights):
-    """Encode the role 2 TensorMaps once per live pointer set.
-
-    The descriptors embed global base addresses, so the cache pins the
-    workspace and weight tensors to keep those addresses stable.
-    """
+    """Cache role 2 TensorMaps for this workspace and retain their weights."""
     layout = buffer.layout
     local, rows = layout.local, layout.rows
-    key = (buffer.buffer.data_ptr(), w1[0].data_ptr(), w1[1].data_ptr(),
-           w2[0].data_ptr(), w2[1].data_ptr(), tile_n, compact_w,
-           tuple(t.data_ptr() for pair in shared_weights for t in pair))
-    cached = _MAP_CACHE.get(key)
+    weights = (*w1, *w2, *(tensor for pair in shared_weights for tensor in pair))
+    # Shared expert count may change while the backing allocations stay the same.
+    key = (tile_n, compact_w, tuple(tensor.data_ptr() for tensor in weights),
+           tuple(payload.shape for payload, _ in shared_weights))
+    cached = buffer._tma_maps.get(key)
     if cached is not None:
         return cached[0]
     l1_payload, l2_payload = w1[0], w2[0]
@@ -250,7 +245,7 @@ def _get_map_values(buffer, w1, w2, tile_n, compact_w, shared_weights):
             raise RuntimeError('SM120 TensorMap is not 128 bytes')
         maps.append((ctypes.c_uint8 * 128).from_buffer_copy(payload))
     map_values = tuple(maps)
-    _MAP_CACHE[key] = (map_values, buffer, w1, w2, shared_weights)
+    buffer._tma_maps[key] = (map_values, weights)
     return map_values
 
 
@@ -308,13 +303,3 @@ def launch_sm120_gc_moe(config, y, w1, w2, buffer, stats,
     binaries, arguments = prepare_role_binaries(
         config, y, w1, w2, buffer, stats, context, shared_weights)
     context.launch(binaries, arguments)
-
-
-def release_workspace(buffer):
-    from ...runtime.sm120_gc_moe import release_workspace_graphs
-
-    address = buffer.buffer.data_ptr()
-    release_workspace_graphs(address)
-    for key in tuple(_MAP_CACHE):
-        if key[0] == address:
-            _MAP_CACHE.pop(key, None)

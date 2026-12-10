@@ -6,7 +6,6 @@ role's PTX/cubin export is owned by its compile, including concurrent ranks.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 import ctypes
 from dataclasses import dataclass, replace
 from math import inf
@@ -210,12 +209,13 @@ class _Prepared:
     projection_maps: bytes
     binaries: tuple[RoleBinary, ...]
     front_maps: bytes
+    # Keep the packed model weights alive for the TensorMaps.
+    keepalive: tuple = ()
 
 
-# Address-bound descriptors contain bytes only. Allocation ownership belongs
-# to the CUDA user object on each child graph, not this bounded host cache.
-_PREPARED_CACHE_CAPACITY = 16
-_CACHE: OrderedDict[tuple, _Prepared] = OrderedDict()
+# As with ordinary FP8-FP4, the prepared cache owns the packed weights.
+# Request tensors and workspace storage are owned by launches and captures.
+_CACHE: dict[tuple, _Prepared] = {}
 _BINARY_CACHE: dict[tuple, tuple[RoleBinary, ...]] = {}
 
 
@@ -503,9 +503,11 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
     if status != cu.CUresult.CUDA_SUCCESS:
         raise RuntimeError(f"cannot query CUDA context: {status}")
     layout = sym_buffer.layout
-    weights = (*l1_weights, *l2_weights, *(x for x in
-        (shared_l1_weights, shared_l2_weights, shared_x, shared_y, routed_norm,
-         *projection_tensors, *(front[:3] if front else ())) if x is not None))
+    # TensorMaps embed these addresses. Other pointers are bound by the child
+    # graph at launch and only their argument metadata affects preparation.
+    map_tensors = (*l1_weights, *l2_weights, shared_l1_weights, shared_l2_weights, shared_x,
+                   *projection_tensors[:1], *(front[:1] if front else ()))
+    launch_tensors = (shared_y, routed_norm, *projection_tensors[1:], *(front[1:3] if front else ()))
     return (int(cuda_context), compiler_identity, green_context.primary_ctx_roles,
             green_context.dispatch_sms,
             green_context.compute_sms,
@@ -522,10 +524,10 @@ def _capture_key(config, sym_buffer, green_context, y, l1_weights, l2_weights,
             routed_weight_linger,
             role_resources, combine_resources, None if front is None else front[3],
             layout.nbytes, layout.ring_tokens, layout.sf_ring_tokens,
-            y.data_ptr(), _tensor_metadata(y),
-            *(item for tensor in weights
-              for item in (tensor.data_ptr(), tuple(tensor.shape),
-                           tuple(tensor.stride()), str(tensor.dtype))))
+            y.data_ptr() if projection_tensors else None, _tensor_metadata(y),
+            tuple((tensor.data_ptr(), _tensor_metadata(tensor)) if tensor is not None else None
+                  for tensor in map_tensors),
+            tuple(_tensor_metadata(tensor) if tensor is not None else None for tensor in launch_tensors))
 
 
 def _tensor_metadata(tensor: torch.Tensor) -> tuple:
@@ -539,7 +541,8 @@ def _binary_key(compiler_identity: CompilerIdentity, role_kernels: tuple,
 
     Every role kernel attribute is included so new constexpr or derived layout
     fields cannot silently reuse an older cubin. Tensor metadata covers the
-    CuTe compile argument types; actual addresses remain in _capture_key.
+    CuTe compile argument types. The prepared key includes TensorMap addresses.
+    The child graph key also includes pointers passed directly as launch arguments.
     """
     key = (compiler_identity,
            tuple(tuple(sorted(vars(kernel).items())) for kernel in role_kernels),
@@ -724,10 +727,7 @@ def prepare_role_binaries(config, y: torch.Tensor,
                        nvlink_timeout_secs, routed_weight_linger,
                        role_resources, combine_resources,
                        compiler_identity, shared_x, shared_y, routed_norm, projection_tensors, front)
-    with COMPILE_LOCK:
-        prepared = _CACHE.get(key)
-        if prepared is not None:
-            _CACHE.move_to_end(key)
+    prepared = _CACHE.get(key)
     if prepared is None:
         with COMPILE_LOCK:
             prepared = _CACHE.get(key)
@@ -939,13 +939,11 @@ def prepare_role_binaries(config, y: torch.Tensor,
 
                 binaries = _get_or_compile_binaries(
                     binary_key, compiler_identity, compiler_target, compile_roles)
-                prepared = _Prepared(maps, projection_maps, binaries, front_maps)
+                packed_weights = (*l1_weights, *l2_weights, shared_l1_weights, shared_l2_weights)
+                prepared = _Prepared(maps, projection_maps, binaries, front_maps, packed_weights)
                 if _compiler_identity(compiler_target) != compiler_identity:
                     raise RuntimeError('compiler identity changed while preparing role binaries')
                 _CACHE[key] = prepared
-                while len(_CACHE) > _PREPARED_CACHE_CAPACITY:
-                    _CACHE.popitem(last=False)
-            _CACHE.move_to_end(key)
     if len(prepared.maps) != TMA_MAP_COUNT * 128:
         raise RuntimeError('cached TensorMap payload disagrees with its configuration')
     signal_arg = ctypes.c_void_p(sym_buffer.buffer.data_ptr())
@@ -1001,11 +999,8 @@ def launch_gc_moe_k3(config, y, l1_weights, l2_weights, sym_buffer,
         shared_l1_weights, shared_l2_weights, context,
         shared_x=shared_x, shared_y=shared_y, routed_norm=routed_norm, norm_eps=norm_eps,
         routed_scale=routed_scale, projection=projection, front=front)
-    # Snapshot the allocation/IPC handle, since a wrapper may later destroy
-    # or detach its views. CUDA owns these references through graph clones
-    # and in-flight executions; the prepared descriptor cache owns none.
-    keepalive = (*l1_weights, *l2_weights, y,
-                 sym_buffer.buffer, sym_buffer.handle,
-                 shared_l1_weights, shared_l2_weights, shared_x, shared_y, routed_norm,
+    # Preserve the allocation and IPC handle through queued work and graph
+    # replays even when a workspace wrapper is detached.
+    keepalive = (sym_buffer.buffer, sym_buffer.handle, y, shared_x, shared_y, routed_norm,
                  *(projection or ()), *(front[:3] if front else ()))
     context.launch(binaries, arguments, keepalive=keepalive)

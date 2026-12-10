@@ -47,6 +47,45 @@ FP4_CODES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 # Test fixtures and reference math for quantized inputs.
 # ---------------------------------------------------------------------------
 
+def check_shared_map_cache(device):
+    from types import SimpleNamespace
+    from weakref import ref
+
+    from gc_moe.jit_kernels.impls.sm120_fp8_fp4_gc_moe import _get_map_values
+
+    h, i, rows = 512, 256, 64
+
+    def routed(n, k):
+        return [torch.empty((1, k // 128, n, 64), dtype=torch.int8, device=device),
+                torch.empty((1, k // 128, n), dtype=torch.int32, device=device).transpose(1, 2)]
+
+    def shared(n, k):
+        return (torch.empty((k // 128, n, 128), dtype=torch.float8_e4m3fn, device=device),
+                torch.empty((k // 128, n), dtype=torch.int32, device=device).t())
+
+    w1, w2 = routed(2 * i, h), routed(h, i)
+    large = (shared(4 * i, h), shared(h, 2 * i))
+    small = []
+    for (payload, sf), (n, k) in zip(large, ((2 * i, h), (h, i))):
+        small.append((payload.flatten()[:n * k].view(k // 128, n, 128),
+                      sf.t().flatten()[:n * (k // 128)].view(k // 128, n).t()))
+    assert all(a.data_ptr() == b.data_ptr() for p, q in zip(small, large) for a, b in zip(p, q))
+    buf = SimpleNamespace(layout=SimpleNamespace(local=1, rows=rows, hidden=h, intermediate=i),
+                          l1_acts=torch.empty((rows, h), dtype=torch.float8_e4m3fn, device=device),
+                          l2_acts=torch.empty((rows, i), dtype=torch.float8_e4m3fn, device=device),
+                          _tma_maps={})
+    one = _get_map_values(buf, w1, w2, 16, True, small)
+    two = _get_map_values(buf, w1, w2, 16, True, large)
+    assert len(one) == len(two) == 6
+    assert all(bytes(a) != bytes(b) for a, b in zip(one[4:], two[4:]))
+    assert _get_map_values(buf, w1, w2, 16, True, small) is one
+    held = ref(w1[0])
+    w1.clear()
+    assert held() is not None
+    buf._tma_maps.clear()
+    assert held() is None
+
+
 def cast_tokens_to_fp8(x: torch.Tensor):
     from deep_gemm.utils import per_token_cast_to_fp8
 
@@ -422,6 +461,8 @@ def main(*, shared=False, readiness=False):
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
+    if shared:
+        check_shared_map_cache(device)
     dist.init_process_group(backend="nccl", device_id=device)
     rank = dist.get_rank()
     num_ranks = dist.get_world_size()

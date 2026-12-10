@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import atexit
 import ctypes
-from collections import OrderedDict
 from dataclasses import dataclass
 from functools import cached_property, lru_cache, wraps
 import hashlib
@@ -271,11 +270,10 @@ class _ChildGraph:
                     _ok(cu.cuGraphKernelNodeSetAttribute(
                         node, cu.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, attr))
                 nodes[binary.role] = node
-            self.instantiate()
-        except Exception:
+        except BaseException:
             try:
                 self.close()
-            except Exception:
+            except BaseException:
                 owner._failed_children.append(self)
                 owner._state = 'failed'
                 _pin_failed_pair(owner)
@@ -294,9 +292,6 @@ class _ChildGraph:
             _ok(cu.cuGraphDestroy(self.graph))
             self.graph = None
         self.kernels.clear()
-
-
-_MAX_CACHED_GRAPHS = 64
 
 
 class GreenContextPair:
@@ -341,7 +336,7 @@ class GreenContextPair:
         self.contexts = []
         self.streams = []
         self.retirement = []
-        self.graphs: OrderedDict[tuple[int, bytes], _ChildGraph] = OrderedDict()
+        self.graphs: dict[bytes, _ChildGraph] = {}
         self._failed_libraries: list[_LoadedKernel] = []
         self._failed_children: list[_ChildGraph] = []
         self._state = 'open'
@@ -422,27 +417,29 @@ class GreenContextPair:
         else:
             common = _KernelArgs(arguments)
             args = (common,) * len(binaries)
-        workspace = args[0].values[0].value
-        key = (workspace, _child_key(binaries, args))
+        key = _child_key(binaries, args)
+        capturing = capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
         graph = self.graphs.get(key)
-        if graph is not None:
-            self.graphs.move_to_end(key)
-        else:
-            if len(self.graphs) >= _MAX_CACHED_GRAPHS:
-                self._drop_graph(next(iter(self.graphs)))
+        cache_miss = graph is None
+        if cache_miss:
             graph = _ChildGraph(self, binaries, args)
-            try:
+        try:
+            if not capturing:
+                graph.instantiate()
+            if cache_miss:
                 self.graphs[key] = graph
-            except Exception:
-                try:
-                    graph.close()
-                except Exception:
+        except BaseException:
+            try:
+                graph.close()
+            except BaseException:
+                if cache_miss:
                     self._failed_children.append(graph)
-                    self._state = 'failed'
-                    _pin_failed_pair(self)
-                    raise
+                self._state = 'failed'
+                _pin_failed_pair(self)
                 raise
-        if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+            self.graphs.pop(key, None)
+            raise
+        if capturing:
             params = cu.CUgraphNodeParams()
             params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
             params.graph.graph = graph.graph
@@ -450,20 +447,8 @@ class GreenContextPair:
             _ok(cu.cuStreamUpdateCaptureDependencies(
                 stream, [child], None, 1,
                 cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
-        elif capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
-            graph.instantiate()
+        else:
             _ok(cu.cuGraphLaunch(graph.executable, stream))
-
-    def _drop_graph(self, key):
-        # CUDA clones a child inserted in a parent graph and defers releasing
-        # an executable's resources until launches already in flight finish.
-        try:
-            self.graphs[key].close()
-        except Exception:
-            self._state = 'failed'
-            _pin_failed_pair(self)
-            raise
-        del self.graphs[key]
 
     @_runtime_locked
     def close(self):
@@ -558,20 +543,6 @@ def _close_runtime():
 
 
 atexit.register(_close_runtime)
-
-
-@_runtime_locked
-def release_workspace_graphs(address: int) -> None:
-    """Retire a workspace's cached children once its caller has retired its graphs."""
-    for pair in _LIVE_PAIRS.values():
-        keys = [key for key in pair.graphs if key[0] == address]
-        if keys:
-            _ok(cu.cuCtxPushCurrent(pair.primary_context))
-            try:
-                for key in keys:
-                    pair._drop_graph(key)
-            finally:
-                _ok(cu.cuCtxPopCurrent())
 
 
 class _ThreadContexts:

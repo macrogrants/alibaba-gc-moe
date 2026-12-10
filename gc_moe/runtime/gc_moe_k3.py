@@ -7,13 +7,14 @@ context is required for Graph kernel nodes: ``func`` remains null.
 from __future__ import annotations
 
 import atexit
-from collections import OrderedDict, deque
+from collections import deque
 import ctypes
 from dataclasses import dataclass, field
 import errno
 from functools import lru_cache, wraps
 import hashlib
 from itertools import count
+import logging
 import os
 import re
 import threading
@@ -213,7 +214,10 @@ _LIBRARY_LOCK = threading.RLock()
 _LOADED_KERNELS: dict[tuple, _LoadedKernel] = {}
 _LIVE_PAIRS: dict[int, 'GreenContextPair'] = {}
 _RUNTIME_STATE = 'open'
-_GRAPH_CACHE_CAPACITY = 16
+_RETIRE_CONDITION = threading.Condition(_LIBRARY_LOCK)
+_EAGER_QUERY_BATCH = 8
+_RETIRE_THREAD: threading.Thread | None = None
+_LOG = logging.getLogger(__name__)
 
 
 def _runtime_locked(function):
@@ -229,7 +233,7 @@ def _native_graph_signals():
     """Native one-way destructor notification; never call Python from CUDA.
 
     A user-object destructor cannot call CUDA, including a Tensor destructor.
-    POSIX sem_post publishes retirement to the calling thread instead. Its
+    POSIX sem_post publishes retirement to the host worker instead. Its
     native return value is ignored by the CUhostFn ABI. libc owns the opaque
     semaphore storage, so no sem_t size/alignment assumptions are required.
     """
@@ -248,9 +252,8 @@ def _native_graph_signals():
 
 
 _GRAPH_SIGNAL_IDS = count()
-_GRAPH_STORAGE: dict[int, '_GraphStorage'] = {}
-_RETIRING_GRAPH_STORAGE: deque[int] = deque()
-_FAILED_USER_OBJECTS: list[object] = []
+_GRAPH_STORAGE: deque['_GraphStorage'] = deque()
+_FAILED_GRAPH_STORAGE: list[tuple[object | None, '_GraphStorage']] = []
 
 
 class _GraphStorage:
@@ -261,7 +264,7 @@ class _GraphStorage:
     still post without entering a finalized Python interpreter.
     """
 
-    def __init__(self, resources: tuple, workspace_ptr: int):
+    def __init__(self, resources: tuple):
         self.libc, self.callback = _native_graph_signals()
         name = f'/gck3-{os.getpid()}-{next(_GRAPH_SIGNAL_IDS)}'.encode()
         self.signal = self.libc.sem_open(name, os.O_CREAT | os.O_EXCL, 0o600, 0)
@@ -273,7 +276,6 @@ class _GraphStorage:
             self.libc.sem_close(self.signal)
             raise OSError(code, os.strerror(code))
         self.resources = resources
-        self.workspace_ptr = workspace_ptr
 
     def retired(self) -> bool:
         if self.libc.sem_trywait(self.signal) == 0:
@@ -288,37 +290,47 @@ class _GraphStorage:
             code = ctypes.get_errno()
             raise OSError(code, os.strerror(code))
         self.signal = None
-        # Tensor/IPC allocation destructors run on the ordinary API thread.
+        # Python and CUDA calls are safe here, outside the native callback.
         self.resources = ()
 
 
-@_runtime_locked
-def _collect_retired_storage(max_checks: int = 8) -> None:
-    # Cached graphs necessarily retain their storage. Poll only evicted graph
-    # owners, with bounded work even when many outer graphs remain alive.
-    for _ in range(min(max_checks, len(_RETIRING_GRAPH_STORAGE))):
-        token = _RETIRING_GRAPH_STORAGE.popleft()
-        storage = _GRAPH_STORAGE[token]
-        if storage.retired():
-            storage.close()
-            del _GRAPH_STORAGE[token]
-        else:
-            _RETIRING_GRAPH_STORAGE.append(token)
+def _collect_retired_storage() -> None:
+    # Only the worker removes from the head. Launches publish at the tail.
+    with _RETIRE_CONDITION:
+        count = len(_GRAPH_STORAGE)
+    for _ in range(count):
+        with _RETIRE_CONDITION:
+            storage = _GRAPH_STORAGE[0]
+        try:
+            retired = storage.retired()
+            if retired:
+                storage.close()
+        except OSError:
+            _FAILED_GRAPH_STORAGE.append((None, storage))
+            _LOG.exception('could not retire K3 graph storage')
+            retired = True
+        with _RETIRE_CONDITION:
+            if retired:
+                _GRAPH_STORAGE.popleft()
+            else:
+                _GRAPH_STORAGE.rotate(-1)
 
 
-def _retain_graph_storage(graph, resources: tuple,
-                          workspace_ptr: int = 0) -> int | None:
-    if not resources:
-        return
-    storage = _GraphStorage(resources, workspace_ptr)
-    token = storage.signal
-    _GRAPH_STORAGE[token] = storage
+def _retain_graph_storage(graph, resources: tuple) -> None:
+    storage = _GraphStorage(resources)
+    try:
+        # launch() holds the lock, so the worker sees the owner only after
+        # registration. Publish its reference before giving it to CUDA.
+        _GRAPH_STORAGE.append(storage)
+    except Exception:
+        storage.close()
+        raise
     try:
         user_object = _ok(cu.cuUserObjectCreate(
-            token, storage.callback, 1,
+            storage.signal, storage.callback, 1,
             cu.CUuserObject_flags.CU_USER_OBJECT_NO_DESTRUCTOR_SYNC))
     except Exception:
-        del _GRAPH_STORAGE[token]
+        _GRAPH_STORAGE.pop()
         storage.close()
         raise
     try:
@@ -326,45 +338,79 @@ def _retain_graph_storage(graph, resources: tuple,
             graph, user_object, 1,
             cu.CUuserObjectRetain_flags.CU_GRAPH_USER_OBJECT_MOVE))
     except Exception:
-        # Failed ownership transfer leaves the initial reference with us.
-        # Keep failed releases pinned rather than free potentially live data.
+        # Keep the original owner alive if CUDA cannot release its reference.
         if cu.cuUserObjectRelease(user_object, 1)[0] != cu.CUresult.CUDA_SUCCESS:
-            _FAILED_USER_OBJECTS.append(user_object)
-        else:
-            _RETIRING_GRAPH_STORAGE.append(token)
+            _FAILED_GRAPH_STORAGE.append((user_object, storage))
+            _GRAPH_STORAGE.pop()
         raise
-    return token
 
 
-@_runtime_locked
-def _release_workspace_storage(workspace_ptr: int) -> None:
-    """Retire cached bindings before the last workspace wrapper detaches."""
-    for owner in tuple(_LIVE_PAIRS.values()):
-        owner._drain_deferred_graphs()
-        for key, graph in tuple(owner.graphs.items()):
-            if graph.workspace_ptr == workspace_ptr:
-                try:
-                    graph.close()
-                except Exception:
-                    owner._state = 'failed'
-                    _pin_failed_pair(owner)
-                    raise
-                del owner.graphs[key]
-    # CUDA destructors notify asynchronously. Captured outer graphs must
-    # already be retired by the caller; a violation leaves storage pinned.
-    deadline = time.monotonic() + 5
-    while any(x.workspace_ptr == workspace_ptr for x in _GRAPH_STORAGE.values()):
-        _collect_retired_storage(len(_RETIRING_GRAPH_STORAGE))
-        if not any(x.workspace_ptr == workspace_ptr for x in _GRAPH_STORAGE.values()):
-            break
-        if time.monotonic() >= deadline:
-            raise RuntimeError('retire captured K3 graphs before destroying their workspace')
-        time.sleep(.001)
+def _retire_storage():
+    # A start interrupted before the OS thread became visible may have been retried.
+    with _RETIRE_CONDITION:
+        if threading.current_thread() is not _RETIRE_THREAD:
+            return
+    # This thread never captures. Its event queries target eager launches.
+    _ok(cu.cuThreadExchangeStreamCaptureMode(cu.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL))
+    next_graph_poll = 0.0
+
+    def has_work():
+        return (_RUNTIME_STATE != 'open' or _GRAPH_STORAGE or
+                any(pair._state == 'open' and pair._eager_launches
+                    for pair in _LIVE_PAIRS.values()))
+
+    while True:
+        with _RETIRE_CONDITION:
+            _RETIRE_CONDITION.wait_for(has_work)
+            if _RUNTIME_STATE != 'open':
+                return
+            queues = [(pair, len(pair._eager_launches)) for pair in _LIVE_PAIRS.values()
+                      if pair._state == 'open' and pair._eager_launches]
+            poll_graphs = bool(_GRAPH_STORAGE) and time.monotonic() >= next_graph_poll
+
+        # Completions on different launch streams can arrive out of order.
+        # Scan one snapshot before backing off and release the lock between batches.
+        made_progress = False
+        for pair, pending in queues:
+            for remaining in range(pending, 0, -_EAGER_QUERY_BATCH):
+                with _RETIRE_CONDITION:
+                    if _RUNTIME_STATE != 'open':
+                        return
+                    if pair._state != 'open' or not pair._eager_launches:
+                        break
+                    try:
+                        _ok(cu.cuCtxPushCurrent(pair.primary_context))
+                        try:
+                            if pair._collect_eager_launches(min(remaining, _EAGER_QUERY_BATCH)):
+                                made_progress = True
+                        finally:
+                            _ok(cu.cuCtxPopCurrent())
+                    except Exception:
+                        pair._state = 'failed'
+                        _pin_failed_pair(pair)
+                        _LOG.exception('could not retire K3 eager work for a CUDA context')
+                        break
+
+        if poll_graphs:
+            _collect_retired_storage()
+            next_graph_poll = time.monotonic() + 0.25
+        if not made_progress:
+            with _RETIRE_CONDITION:
+                _RETIRE_CONDITION.wait_for(lambda: _RUNTIME_STATE != 'open', timeout=0.05)
+
+
+def _schedule_retirement():
+    # launch() holds the runtime lock through publishing the new owner.
+    global _RETIRE_THREAD
+    if _RETIRE_THREAD is None or not _RETIRE_THREAD.is_alive():
+        _RETIRE_THREAD = threading.Thread(target=_retire_storage, name='gc-moe-k3-retirement', daemon=True)
+        _RETIRE_THREAD.start()
+    _RETIRE_CONDITION.notify()
 
 
 class _ChildGraph:
     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
-                 arguments: Sequence[_KernelArgs], keepalive: tuple):
+                 arguments: Sequence[_KernelArgs]):
         roles = tuple(x.role for x in binaries)
         if roles not in VALID_ROLE_ORDERS:
             raise ValueError(f'invalid K3 role order {roles}, expected one of {VALID_ROLE_ORDERS}')
@@ -373,10 +419,7 @@ class _ChildGraph:
         self.graph = None
         self.executable = None
         self.kernels = []
-        self.storage_token = None
         self.arguments = tuple(arguments)
-        # Every K3 node ABI starts with the symmetric workspace pointer.
-        self.workspace_ptr = int(arguments[0].values[0].value)
         try:
             self.graph = _ok(cu.cuGraphCreate(0))
             nodes = {}
@@ -430,16 +473,10 @@ class _ChildGraph:
                     _ok(cu.cuGraphKernelNodeSetAttribute(
                         node, cu.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, attr))
                 nodes[binary.role] = node
-            # Child-node clones and instantiated/running graphs retain this
-            # user object even after the bounded host cache evicts our graph.
-            self.storage_token = _retain_graph_storage(
-                self.graph, keepalive, self.workspace_ptr)
-            # Capture only needs the template. Instantiate lazily on an eager
-            # launch; cuGraphInstantiate is prohibited during stream capture.
-        except Exception:
+        except BaseException:
             try:
                 self.close()
-            except Exception:
+            except BaseException:
                 owner._failed_children.append(self)
                 owner._state = 'failed'
                 _pin_failed_pair(owner)
@@ -457,9 +494,6 @@ class _ChildGraph:
         if self.graph is not None:
             _ok(cu.cuGraphDestroy(self.graph))
             self.graph = None
-        if self.storage_token is not None:
-            _RETIRING_GRAPH_STORAGE.append(self.storage_token)
-            self.storage_token = None
         self.kernels.clear()
 
 
@@ -502,8 +536,9 @@ class GreenContextPair:
         self.streams = []
         self.retirement = []
         self._assist_support: dict[tuple, bool] = {}
-        self.graphs: OrderedDict[bytes, _ChildGraph] = OrderedDict()
-        self._deferred_graphs: deque[_ChildGraph] = deque()
+        self.graphs: dict[bytes, _ChildGraph] = {}
+        self._eager_launches: deque[tuple[object, tuple]] = deque()
+        self._eager_events: list[object] = []
         self._failed_libraries: list[_LoadedKernel] = []
         self._failed_children: list[_ChildGraph] = []
         self._state = 'open'
@@ -588,7 +623,7 @@ class GreenContextPair:
 
     @_runtime_locked
     def launch(self, binaries: Sequence[RoleBinary], arguments: Sequence,
-               stream: int | None = None, *, keepalive: tuple = ()) -> None:
+               stream: int | None = None, *, keepalive: tuple) -> None:
         if _RUNTIME_STATE != 'open':
             raise RuntimeError(f"kernel runtime is {_RUNTIME_STATE}")
         if self._state != 'open':
@@ -604,47 +639,35 @@ class GreenContextPair:
         if len(arguments) != len(binaries):
             raise ValueError('expected one argument vector per K3 node')
         args = tuple(_KernelArgs(item) for item in arguments)
+        capturing = capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
+        if not capturing:
+            self._collect_eager_launches()
+        _schedule_retirement()
         key = _child_key(binaries, args)
-        # Dropping the final Tensor/IPC reference can invoke allocator CUDA
-        # calls. Defer that host-side work until outside stream capture.
-        if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
-            self._drain_deferred_graphs()
-            _collect_retired_storage()
         graph = self.graphs.get(key)
-        if graph is None:
-            graph = _ChildGraph(self, binaries, args, keepalive)
-            try:
+        cache_miss = graph is None
+        if cache_miss:
+            graph = _ChildGraph(self, binaries, args)
+        try:
+            if not capturing:
+                graph.instantiate()
+            if cache_miss:
                 self.graphs[key] = graph
-            except Exception:
-                try:
-                    graph.close()
-                except Exception:
+        except BaseException:
+            try:
+                graph.close()
+            except BaseException:
+                if cache_miss:
                     self._failed_children.append(graph)
-                    self._state = 'failed'
-                    _pin_failed_pair(self)
-                    raise
+                self._state = 'failed'
+                _pin_failed_pair(self)
                 raise
-            while len(self.graphs) > _GRAPH_CACHE_CAPACITY:
-                old_key = next(iter(self.graphs))
-                old_graph = self.graphs[old_key]
-                if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
-                    # Destroying an instantiated executable is also forbidden
-                    # by global capture. Drop it from the LRU now and destroy
-                    # it after capture, while CUDA keeps the parent clone live.
-                    self._deferred_graphs.append(old_graph)
-                else:
-                    try:
-                        old_graph.close()
-                    except Exception:
-                        self._state = 'failed'
-                        _pin_failed_pair(self)
-                        raise
-                del self.graphs[old_key]
-            if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
-                _collect_retired_storage()
-        else:
-            self.graphs.move_to_end(key)
-        if capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE:
+            self.graphs.pop(key, None)
+            raise
+        if capturing:
+            # The outer graph and its clones retain request tensors. The
+            # cached child holds CUDA graph handles and their launch arguments.
+            _retain_graph_storage(parent, keepalive)
             params = cu.CUgraphNodeParams()
             params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
             params.graph.graph = graph.graph
@@ -652,34 +675,58 @@ class GreenContextPair:
             _ok(cu.cuStreamUpdateCaptureDependencies(
                 stream, [child], None, 1,
                 cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
-        elif capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_NONE:
-            graph.instantiate()
-            _ok(cu.cuGraphLaunch(graph.executable, stream))
+            return
+        self._launch_eager(graph.executable, stream, keepalive)
 
-    def _drain_deferred_graphs(self) -> None:
-        while self._deferred_graphs:
-            graph = self._deferred_graphs[0]
-            try:
-                graph.close()
-            except Exception:
-                self._state = 'failed'
-                _pin_failed_pair(self)
-                raise
-            self._deferred_graphs.popleft()
+    def _launch_eager(self, executable, stream, keepalive: tuple) -> None:
+        """Transfer an event and submit work under the caller's runtime lock."""
+        event = None
+        try:
+            event = (self._eager_events[-1] if self._eager_events else
+                     _ok(cu.cuEventCreate(cu.CUevent_flags.CU_EVENT_DISABLE_TIMING)))
+            self._eager_launches.append((event, keepalive))
+            if self._eager_events:
+                self._eager_events.pop()
+        except BaseException:
+            # No work was submitted. Undo whichever mutations completed.
+            if event is not None:
+                if self._eager_launches and self._eager_launches[-1][0] is event:
+                    self._eager_launches.pop()
+                if not self._eager_events or self._eager_events[-1] is not event:
+                    _ok(cu.cuEventDestroy(event))
+            raise
+        try:
+            _ok(cu.cuGraphLaunch(executable, stream))
+            _ok(cu.cuEventRecord(event, stream))
+        except BaseException:
+            # The graph may be running while the event still reports an older completion.
+            self._state = 'failed'
+            _pin_failed_pair(self)
+            raise
 
-    @_runtime_locked
-    def _clear_graph_cache(self) -> None:
-        """Drop host graph references; CUDA retains in-flight/captured storage."""
-        self._drain_deferred_graphs()
-        for key, graph in tuple(self.graphs.items()):
+    def _collect_eager_launches(self, limit: int = _EAGER_QUERY_BATCH, *, wait: bool = False) -> bool:
+        """Return whether this batch reclaimed any events. Teardown waits for all of them."""
+        pending = len(self._eager_launches)
+        for _ in range(pending if wait else min(limit, pending)):
+            event = self._eager_launches[0][0]
+            if wait:
+                _ok(cu.cuEventSynchronize(event))
+            else:
+                result = cu.cuEventQuery(event)
+                if result[0] == cu.CUresult.CUDA_ERROR_NOT_READY:
+                    self._eager_launches.rotate(-1)
+                    continue
+                _ok(result)
             try:
-                graph.close()
-            except Exception:
-                self._state = 'failed'
-                _pin_failed_pair(self)
+                self._eager_events.append(event)
+                self._eager_launches.popleft()
+            except BaseException:
+                # A foreground query can be interrupted between these two mutations.
+                if (self._eager_launches and self._eager_launches[0][0] is event and
+                        self._eager_events and self._eager_events[-1] is event):
+                    self._eager_events.pop()
                 raise
-            del self.graphs[key]
-        _collect_retired_storage()
+        return len(self._eager_launches) < pending
 
     @_runtime_locked
     def close(self):
@@ -709,11 +756,16 @@ class GreenContextPair:
                         _ok(cu.cuEventSynchronize(event))
                     else:
                         raise RuntimeError(f"cannot retire Green context work: {status}")
-            self._clear_graph_cache()
+            self._collect_eager_launches(wait=True)
+            while self._eager_events:
+                _ok(cu.cuEventDestroy(self._eager_events[-1]))
+                self._eager_events.pop()
+            for key, graph in tuple(self.graphs.items()):
+                graph.close()
+                del self.graphs[key]
             for graph in self._failed_children:
                 graph.close()
             self._failed_children.clear()
-            _collect_retired_storage()
             while self._failed_libraries:
                 self._failed_libraries[-1].close()
                 self._failed_libraries.pop()
@@ -772,7 +824,17 @@ def _close_runtime():
     _RUNTIME_STATE = 'closed'
 
 
-atexit.register(_close_runtime)
+def _shutdown_runtime():
+    try:
+        _close_runtime()
+    finally:
+        with _RETIRE_CONDITION:
+            _RETIRE_CONDITION.notify_all()
+        if _RETIRE_THREAD is not None and _RETIRE_THREAD.is_alive():
+            _RETIRE_THREAD.join()
+
+
+atexit.register(_shutdown_runtime)
 
 
 class _ThreadContexts:

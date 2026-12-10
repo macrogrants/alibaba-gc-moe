@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import astuple, fields
 from typing import Tuple, overload
 import types
-import weakref
 
 import torch
 import torch.distributed as dist
@@ -13,9 +12,6 @@ import torch.distributed._symmetric_memory as symm_mem
 
 from ..jit_kernels.heuristics.gc_moe_k3 import get_block_m_for_gc_moe_k3, get_ring_tokens
 from ..layout.gc_moe_k3 import GCK3BufferLayout, TOKEN_ALIGNMENT, align
-
-
-_LIVE_BUFFERS = weakref.WeakValueDictionary()
 
 
 class GCK3SymmBuffer:
@@ -160,20 +156,13 @@ class GCK3SymmBuffer:
                 if spec.nbytes % elem_size:
                     raise AssertionError(f"unaligned view {name}")
             setattr(self, name, view)
-        _LIVE_BUFFERS[id(self)] = self
 
     def destroy(self):
-        if self.buffer is not None:
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError('destroy K3 workspaces outside stream capture')
-            pointer = self.buffer.data_ptr()
-            shared = any(other is not self and other.buffer is not None and
-                         other.buffer.data_ptr() == pointer
-                         for other in tuple(_LIVE_BUFFERS.values()))
-            if not shared:
-                from ..runtime.gc_moe_k3 import _release_workspace_storage
-                _release_workspace_storage(pointer)
-        _LIVE_BUFFERS.pop(id(self), None)
+        """Detach this wrapper from its symmetric allocation.
+
+        Before releasing the last wrapper, stop new launches, retire outer
+        graphs, and wait for work using the allocation on every group rank.
+        """
         for name in self._views:
             setattr(self, name, None)
         self.peer_addresses = self.handle = self.buffer = self.group = None

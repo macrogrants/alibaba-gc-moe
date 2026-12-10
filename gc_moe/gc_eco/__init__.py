@@ -15,7 +15,8 @@ from ..layout.gc_moe_eco import GCBufferLayout, TOKEN_ALIGNMENT, align
 
 
 class _LaunchCache:
-    def __init__(self):
+    def __init__(self, device):
+        self.device = device
         self.prepared = {}
         self.dispatch_metas = {}
         self.peer_table = None
@@ -27,7 +28,8 @@ class GCECOSymmBuffer:
 
     Each token routes to distinct experts. Stage logical IDs in `topk_idx`
     for online ECO or EPLB and physical IDs for plain mode. Serialize launches
-    across aliases, and retire graphs using this workspace before destroying it.
+    across aliases. Finish GPU work and retire graphs before destroying the
+    workspace. Use release_cached_launches() to release the separate cache.
     """
 
     _views = ('x', 'x_sf', 'topk_idx', 'topk_weights', 'shared_l1_acts',
@@ -61,7 +63,6 @@ class GCECOSymmBuffer:
                                      self.num_max_tokens_per_rank, num_topk,
                                      hidden, intermediate_hidden, ring_tokens,
                                      sf_ring_tokens, num_shared_experts, eco=True)
-        self._launch_cache = _LaunchCache()
         if base is None:
             allocator = torch if group.size() == 1 else symm_mem
             self.buffer = allocator.empty(self.layout.nbytes, dtype=torch.int8, device='cuda')
@@ -94,6 +95,7 @@ class GCECOSymmBuffer:
                     peer_addresses[self.rank_idx] != self.buffer.data_ptr()):
                 raise RuntimeError('base rendezvous returned invalid peer addresses')
             self.peer_addresses = peer_addresses
+        self._launch_cache = _LaunchCache(self.buffer.device)
         for name in self._views:
             spec = self.layout.views[name]
             if spec.nbytes == 0:
@@ -130,16 +132,16 @@ class GCECOSymmBuffer:
 
         Retire outer CUDA graphs captured through this wrapper first, and
         serialize this call with launches and replays that use the allocation.
-        The workspace can be reused for a new placement after this call.
+        Use this before changing placements or when disposing of the workspace.
+        After destroy(), this still releases the cache for the retired workspace.
         """
         cache = self._launch_cache
         if not (cache.prepared or cache.dispatch_metas or cache.contexts or cache.peer_table is not None):
             return
-        device = self.buffer.device
-        with torch.cuda.device(device):
+        with torch.cuda.device(cache.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError('release ECO cached launches outside CUDA Graph capture')
-            torch.cuda.synchronize(device)
+            torch.cuda.synchronize(cache.device)
             for context in cache.contexts:
                 context.release_cached_graphs(cache)
         cache.contexts.clear()
@@ -148,8 +150,7 @@ class GCECOSymmBuffer:
         cache.peer_table = None
 
     def destroy(self) -> None:
-        """Release cached launches and workspace references after retiring outer graphs."""
-        self.release_cached_launches()
+        """Detach the wrapper after all ranks have finished using it."""
         for name in self._views:
             setattr(self, name, None)
         self.peer_addresses = self.handle = self.buffer = self.group = None

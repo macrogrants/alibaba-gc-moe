@@ -550,24 +550,3 @@ def get_context() -> GreenContextPair:
     elif contexts[key]._state != 'open':
         raise RuntimeError(f"cached Green context pair is {contexts[key]._state}")
     return contexts[key]
-
-
-@_runtime_locked
-def release_workspace_graphs(address: int):
-    """Retire cached children after the caller has retired outer graphs and GPU work."""
-    for pair in _LIVE_PAIRS.values():
-        keys = [key for key, child in pair.graphs.items()
-                if child.arguments[0].values[0].value == address]
-        if keys:
-            _ok(cu.cuCtxPushCurrent(pair.primary_context))
-            try:
-                for key in keys:
-                    try:
-                        pair.graphs[key].close()
-                    except Exception:
-                        pair._state = 'failed'
-                        _pin_failed_pair(pair)
-                        raise
-                    del pair.graphs[key]
-            finally:
-                _ok(cu.cuCtxPopCurrent())

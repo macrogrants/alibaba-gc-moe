@@ -43,6 +43,19 @@ from gc_moe.jit_kernels.heuristics.gc_moe_eco import (
 )
 from gc_moe.jit_kernels.impls.sm100_fp8_fp4_gc_moe_eco import _token_bucket
 from gc_moe.layout.gc_moe_eco import ECO_SIGNAL_OFFSETS, get_eco_plan_smem_offsets
+from gc_moe.runtime import gc_moe_eco as eco_runtime
+
+
+def _cache_graph_count(cache) -> int:
+    """Child graphs bound to one launch cache across the live context pairs."""
+    return sum(len(pair.graphs.get(cache, {}))
+               for pair in eco_runtime._LIVE_PAIRS.values())
+
+
+def _assert_cache_released(cache) -> None:
+    assert not cache.prepared and not cache.dispatch_metas and not cache.contexts
+    assert cache.peer_table is None
+    assert all(cache not in pair.graphs for pair in eco_runtime._LIVE_PAIRS.values())
 
 
 def _check_placement(weights: np.ndarray, num_ranks: int, num_physical: int) -> np.ndarray:
@@ -427,16 +440,12 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
 
     plain_ids = np.arange(rank * (e // ranks), (rank + 1) * (e // ranks))
     plain_weights = gc_moe.transform_weights_for_gc_moe(*_routed_weights(plain_ids, case, device))
-    plain_kwargs, eco_shared = {}, {}
+    plain_kwargs = {}
     if case.shared:
         shared = _shared_weights(case, device)
         p1, p2 = gc_moe.transform_weights_for_gc_moe(*shared)
-        e1, e2 = gc_moe.transform_weights_for_gc_moe_eco(*shared)
         recipe = (1, 1, 32) if case.shared_weight_gran_k == 32 else (1, 128, 128)
         plain_kwargs = dict(shared_l1_weights=p1, shared_l2_weights=p2, shared_recipe=recipe)
-        eco_shared = dict(shared_l1_weights=e1, shared_l2_weights=e2)
-        if case.shared_weight_gran_k != 32:
-            eco_shared['shared_recipe'] = recipe
 
     ref = torch.empty((t, case.hidden), device=device, dtype=torch.bfloat16)
     out = torch.empty_like(ref)
@@ -512,7 +521,13 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
         eco_weights = gc_moe.transform_weights_for_gc_moe_eco(*(
             (payload, scales.contiguous()) for payload, scales in _routed_weights(eco_ids, case, device)
         ))
-        eco_kwargs = dict(eco_shared)
+        eco_kwargs = {}
+        if case.shared:
+            # Pack independent ECO tensors so only its cache owns them after deletion.
+            eco_kwargs['shared_l1_weights'], eco_kwargs['shared_l2_weights'] = (
+                gc_moe.transform_weights_for_gc_moe_eco(*shared))
+            if case.shared_weight_gran_k != 32:
+                eco_kwargs['shared_recipe'] = recipe
         if case.eplb:
             metas, _ = build_eplb_metas(placement, e, device)
             eco_kwargs.update(eplb_meta=metas[0], eplb_logical_experts=e)
@@ -520,7 +535,7 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
             eco_kwargs['eco_meta'] = gc_moe.build_eco_meta(placement, ranks, e, device)
 
         sr_modes = ('0', '1') if case.eplb else (None,)
-        for sr_idx, sr_val in enumerate(sr_modes):
+        for sr_val in sr_modes:
             env_patch = dict(case.env)
             if sr_val is not None:
                 env_patch['GC_MOE_SELF_ROUTE'] = sr_val
@@ -544,26 +559,31 @@ def _check_gpu_case(case: _Case, device: torch.device, rank: int, ranks: int) ->
                 for _ in range(7):
                     graph.replay()
                     check(placement)
-                if case.placements > 1 and sr_idx == len(sr_modes) - 1:
+                if case.placements > 1 and sr_val == sr_modes[-1]:
                     cache = eco._launch_cache
-                    contexts = tuple(cache.contexts)
                     retained = [weakref.ref(tensor) for pair in eco_weights for tensor in pair]
+                    if case.shared:
+                        retained.extend(weakref.ref(tensor) for name in ('shared_l1_weights', 'shared_l2_weights')
+                                        for tensor in eco_kwargs[name])
                     retained.extend(weakref.ref(tensor) for entry in cache.dispatch_metas.values()
                                     for tensor in entry[:2])
                     del eco_weights, eco_kwargs
-                    assert all(reference() is not None for reference in retained)
+                    assert all(ref() is not None for ref in retained)
+                    out.fill_(float('nan'))
                     graph.replay()
                     check(placement)
-                    del graph
+                    graph.reset()
                     eco.release_cached_launches()
-                    assert not (cache.prepared or cache.dispatch_metas or cache.contexts)
-                    assert cache.peer_table is None and all(cache not in ctx.graphs for ctx in contexts)
-                    assert all(reference() is None for reference in retained)
+                    _assert_cache_released(cache)
+                    assert all(ref() is None for ref in retained)
                 else:
-                    del graph
+                    graph.reset()
     torch.cuda.synchronize()
     dist.barrier()
+    cache = eco._launch_cache
     eco.destroy()
+    eco.release_cached_launches()
+    _assert_cache_released(cache)
     plain.destroy()
     if rank == 0:
         print(f'ok CUDA {case}', flush=True)
@@ -646,7 +666,7 @@ def _check_rank_token_switch(case: _Case, device: torch.device, rank: int, ranks
         prepared_count = len({_token_bucket(c) for c in counts})
         graph_count = len(set(counts))
         assert len(cache.dispatch_metas) == 1 and len(cache.prepared) == prepared_count
-        assert sum(len(ctx.graphs[cache]) for ctx in cache.contexts) == graph_count
+        assert _cache_graph_count(cache) == graph_count
         expected_roles = (1, 2, 3) if fused else (1, 2, 3, 4)
         actual_roles = {tuple(binary.role for binary in prepared.binaries) for prepared in cache.prepared.values()}
         assert actual_roles == {expected_roles}, (case, actual_roles, expected_roles)
@@ -676,16 +696,13 @@ def _check_rank_token_switch(case: _Case, device: torch.device, rank: int, ranks
         for snapshot in skew_queued:
             check(*snapshot)
         assert len(cache.dispatch_metas) == 1 and len(cache.prepared) == prepared_count
-        assert sum(len(ctx.graphs[cache]) for ctx in cache.contexts) == graph_count
-        contexts = tuple(cache.contexts)
-        graphs.clear()
-        eco.release_cached_launches()
-        assert not (cache.prepared or cache.dispatch_metas or cache.contexts)
-        assert all(cache not in ctx.graphs for ctx in contexts)
+        assert _cache_graph_count(cache) == graph_count
     finally:
         graphs.clear()
+        eco.release_cached_launches()
         eco.destroy()
         plain.destroy()
+    _assert_cache_released(eco._launch_cache)
     if rank == 0:
         planner = 'fused' if fused else 'standalone'
         print(f'ok ECO rank token switch with {planner} planner, SF staging and independent CUDA graphs', flush=True)

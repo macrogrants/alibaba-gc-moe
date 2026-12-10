@@ -38,8 +38,11 @@ RMSNorm replacements. RMSNorm follows vLLM's default compiled IR semantics.
 
 from __future__ import annotations
 import argparse
+from collections import deque
 import gc
 import time
+import unittest
+from unittest.mock import patch
 import weakref
 from datetime import timedelta
 import json
@@ -54,6 +57,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import gc_moe
 from gc_moe.layout.gc_moe_k3 import ceil_div
+from gc_moe.runtime import gc_moe_k3 as runtime
 
 assert Path(gc_moe.__file__).resolve().is_relative_to(ROOT), gc_moe.__file__
 import deep_gemm
@@ -2266,9 +2270,10 @@ class Operators:
         self.call_gc(out, data, prefix, self.norm_weight, self.up_weight)
 
     def call_gc(self, out, states, prefix, norm_weight, up_proj_weight, *,
-                front_weight=None, router_bias=None, valid_token_count=None):
-        self.alias_calls += 1
-        buffer = self.alias if self.alias_calls % 2 else self.buffers[1]
+                front_weight=None, router_bias=None, valid_token_count=None, buffer=None):
+        if buffer is None:
+            self.alias_calls += 1
+            buffer = self.alias if self.alias_calls % 2 else self.buffers[1]
         gc_moe.fp8_fp4_gc_moe_k3(
             out, *self.weights, buffer, hidden_states=states,
             front_weight=self.front_weight if front_weight is None else front_weight,
@@ -2373,7 +2378,6 @@ def write_result(a, obj):
 
 def check_expert_weight_aliases(ops, states, prefix):
     """Output must not overwrite a weight, even in a later strided SF column."""
-    from unittest.mock import patch
     from gc_moe.apis.gc_moe_k3 import _sf_overlaps
     from gc_moe.jit_kernels.impls import sm100_fp8_fp4_gc_moe_k3 as prepared
 
@@ -2412,21 +2416,106 @@ def check_expert_weight_aliases(ops, states, prefix):
             ops.weights = original
 
 
+class EagerEventInterruptions(unittest.TestCase):
+    def setUp(self):
+        self.pair = object.__new__(runtime.GreenContextPair)
+        self.event = object()
+        self.pair._eager_events = [self.event]
+        self.pair._eager_launches = deque()
+        self.pair._state = 'open'
+        self.success = runtime.cu.CUresult.CUDA_SUCCESS
+
+    def test_interrupt_starting_retirement_worker(self):
+        with runtime._RETIRE_CONDITION, patch.object(runtime, '_RETIRE_THREAD', None), \
+             patch.object(runtime.threading, 'Thread') as factory:
+            worker = factory.return_value
+            worker.start.side_effect = KeyboardInterrupt
+            worker.is_alive.return_value = True
+            with self.assertRaises(KeyboardInterrupt):
+                runtime._schedule_retirement()
+            runtime._schedule_retirement()
+            factory.assert_called_once()
+            worker.start.assert_called_once()
+            self.assertIs(runtime._RETIRE_THREAD, worker)
+
+    def test_interrupt_after_publication(self):
+        class InterruptedQueue(deque):
+            def append(self, entry):
+                super().append(entry)
+                raise KeyboardInterrupt
+
+        self.pair._eager_launches = InterruptedQueue()
+        for pooled in (True, False):
+            with self.subTest(pooled=pooled):
+                pool = [self.event] if pooled else []
+                self.pair._eager_events = pool.copy()
+                with patch.object(runtime.cu, 'cuEventCreate', return_value=(self.success, self.event)), \
+                     patch.object(runtime.cu, 'cuEventDestroy', return_value=(self.success,)) as destroy, \
+                     patch.object(runtime.cu, 'cuGraphLaunch') as launch:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.pair._launch_eager(None, None, ())
+                    launch.assert_not_called()
+                    if pooled:
+                        destroy.assert_not_called()
+                    else:
+                        destroy.assert_called_once_with(self.event)
+                self.assertEqual(self.pair._state, 'open')
+                self.assertEqual(self.pair._eager_events, pool)
+                self.assertFalse(self.pair._eager_launches)
+
+    def test_interrupt_before_record(self):
+        keepalive = (object(),)
+        with patch.dict(runtime._FAILED_PAIRS), \
+             patch.object(runtime.cu, 'cuGraphLaunch', return_value=(self.success,)) as launch, \
+             patch.object(runtime.cu, 'cuEventRecord', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.pair._launch_eager(None, None, keepalive)
+            launch.assert_called_once()
+            self.assertEqual(self.pair._state, 'failed')
+            self.assertIs(runtime._FAILED_PAIRS[id(self.pair)], self.pair)
+            self.assertFalse(self.pair._eager_events)
+            self.assertEqual(list(self.pair._eager_launches), [(self.event, keepalive)])
+
+    def test_interrupt_returning_completed_event(self):
+        class InterruptedQueue(deque):
+            def popleft(self):
+                raise KeyboardInterrupt
+
+        entry = (self.event, (object(),))
+        self.pair._eager_launches = InterruptedQueue([entry])
+        self.pair._eager_events = []
+        with patch.object(runtime.cu, 'cuEventQuery', return_value=(self.success,)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.pair._collect_eager_launches()
+        self.assertEqual(list(self.pair._eager_launches), [entry])
+        self.assertFalse(self.pair._eager_events)
+
+
 def check_gc_storage_lifetime(a, ops, data, prefix, expected):
-    """Evict live graph bindings, clone/replay, then release temporary inputs."""
-    from gc_moe.runtime import gc_moe_k3 as runtime
-    from gc_moe.jit_kernels.impls import sm100_fp8_fp4_gc_moe_k3 as prepared
+    """Clone and replay graphs while eager requests and captures retire independently."""
+    from gc_moe.jit_kernels.impls import sm100_fp8_fp4_gc_moe_k3 as jit
 
     context = runtime.get_context(num_ranks=a.world)
     start_bytes = torch.cuda.memory_allocated(a.device)
     t = data.shape[0]
-    # Warm binaries and fill the bounded cache. The new pointer set below
-    # deliberately creates/evicts a child graph during stream capture.
-    for _ in range(runtime._GRAPH_CACHE_CAPACITY):
-        packet = data.clone()
-        out = ops.output(1, t)
-        ops.call(1, out, packet, prefix)
-    del packet, out
+    # Keep the captured output address fixed while changing only the prefix.
+    # A separate eager output supplies the reference for the second prefix.
+    out = ops.output(1, t)
+    ops.call(1, out, data, prefix)
+    prepared_count = len(jit._CACHE)
+    other_prefix = prefix + 8
+    expected_other = ops.output(1, t).fill_(float("nan"))
+    ops.call(1, expected_other, data, other_prefix)
+    assert not torch.equal(out, expected_other)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ops.call(1, out, data, other_prefix)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(out, expected_other, rtol=0, atol=0)
+    assert len(jit._CACHE) == prepared_count
+    graph.reset()
+    del graph, out, expected_other, other_prefix
     torch.cuda.synchronize()
     packet = data.clone()
     out = ops.output(1, t).fill_(float("nan"))
@@ -2436,13 +2525,15 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
     captured_front = ops.front_weight.clone()
     captured_bias = ops.router_bias.clone()
     captured_live_tokens = torch.tensor(t, dtype=torch.int32, device=data.device)
+    graph_count = len(context.graphs)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
         ops.call_gc(out, packet, captured_prefix, captured_norm, captured_up,
                     front_weight=captured_front, router_bias=captured_bias,
                     valid_token_count=captured_live_tokens)
     graph.instantiate()
-    # Exercise CUDA's child -> parent -> clone -> executable ownership.
+    assert len(context.graphs) == graph_count + 1
+    # Exercise the captured parent's ownership through a raw CUDA clone.
     clone = runtime._ok(runtime.cu.cuGraphClone(graph.raw_cuda_graph()))
     executable = runtime._ok(runtime.cu.cuGraphInstantiate(clone, 0))
     captured = {
@@ -2458,7 +2549,6 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
     graph.reset()
     del graph, out, packet, captured_prefix, captured_norm, captured_up
     del captured_front, captured_bias, captured_live_tokens
-    context._clear_graph_cache()
     gc.collect()
     retained = {name: ref() is not None for name, ref in captured.items()}
     clone_retained_inputs = all(retained.values())
@@ -2467,7 +2557,7 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
     dist.all_gather_object(retained_by_rank, clone_retained_inputs)
 
     temporary = []
-    calls = runtime._GRAPH_CACHE_CAPACITY * 4
+    calls = 64
     for _ in range(calls):
         packet = data.clone()
         out = ops.output(1, t)
@@ -2475,16 +2565,10 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
         ops.call(1, out, packet, prefix)
     del out, packet
     torch.cuda.synchronize()
-    bounded = (
-        len(context.graphs) <= runtime._GRAPH_CACHE_CAPACITY
-        and len(prepared._CACHE) <= prepared._PREPARED_CACHE_CAPACITY
-    )
-    context._clear_graph_cache()
 
     def wait_released(references):
         deadline = time.monotonic() + 5
         while True:
-            runtime._collect_retired_storage()
             gc.collect()
             live = sum(ref() is not None for ref in references)
             if live == 0 or time.monotonic() >= deadline:
@@ -2492,10 +2576,10 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
             time.sleep(0.005)
 
     temporary_live = wait_released(temporary)
-    # The original child was evicted; only the independently cloned graph
-    # now keeps these allocations alive. Destroy host handles immediately
-    # after launch to exercise the pending-execution reference as well.
+    # Destroy the cloned graph's handles after launch to test ownership
+    # during pending execution.
     replay = all(retained_by_rank)
+    final = captured["output"]()
     if replay:
         runtime._ok(runtime.cu.cuGraphLaunch(
             executable, torch.cuda.current_stream(a.device).cuda_stream
@@ -2503,21 +2587,47 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
     runtime._ok(runtime.cu.cuGraphExecDestroy(executable))
     runtime._ok(runtime.cu.cuGraphDestroy(clone))
     torch.cuda.synchronize()
-    final = captured["output"]()
     precision = (
         replay and final is not None and cosine(final, expected) >= a.cosine_threshold
         and relative_l2(final, expected) <= 0.02
     )
     del final
     captured_live = wait_released(captured.values())
+
+    # A capture-only service can retire graph outputs and IPC storage without
+    # making another eager call or clearing the child graph cache.
+    capture_buffer = gc_moe.get_symm_buffer_for_gc_moe_k3(
+        dist.group.WORLD, a.num_experts, a.num_max_tokens_per_rank, a.num_topk,
+        a.hidden, a.intermediate_hidden, activation=a.activation,
+        num_shared_experts=a.num_shared_experts, shared_hidden=a.shared_hidden,
+        shared_intermediate_hidden=a.shared_intermediate_hidden,
+    )
+    capture_only = [weakref.ref(capture_buffer.buffer)]
+    capture_calls = 24
+    try:
+        for _ in range(capture_calls):
+            packet = data.clone()
+            out = ops.output(1, t)
+            capture_only.extend((weakref.ref(packet), weakref.ref(out)))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                ops.call_gc(out, packet, prefix, ops.norm_weight, ops.up_weight, buffer=capture_buffer)
+            graph.replay()
+            graph.reset()
+            del graph, out, packet
+    finally:
+        torch.cuda.synchronize()
+        dist.barrier()
+        capture_buffer.destroy()
+    capture_only_live = wait_released(capture_only)
     end_bytes = torch.cuda.memory_allocated(a.device)
     return dict(
         passed=bool(
             clone_retained_inputs
             and precision
-            and bounded
             and not temporary_live
             and not captured_live
+            and not capture_only_live
             and end_bytes <= start_bytes + 1024 * 1024
         ),
         primary_ctx_roles=bool(context.primary_ctx_roles),
@@ -2527,9 +2637,10 @@ def check_gc_storage_lifetime(a, ops, data, prefix, expected):
         clone_retained_inputs=clone_retained_inputs,
         clone_retained_tensors=retained,
         clone_replay_precision=bool(precision),
-        caches_bounded=bounded,
         temporary_tensors_remaining=temporary_live,
         captured_tensors_remaining=captured_live,
+        capture_only_calls=capture_calls,
+        capture_only_tensors_remaining=capture_only_live,
         allocated_bytes_before=start_bytes,
         allocated_bytes_after=end_bytes,
     )
@@ -2718,6 +2829,8 @@ def check_outputs(ops, data, prefix, expected):
 
 def run():
     a = arguments()
+    # Run the driver-mock tests before starting CUDA work or the retirement worker.
+    unittest.defaultTestLoader.loadTestsFromTestCase(EagerEventInterruptions).debug()
     initialize(a)
     pairs, weights, shared_weights = build_weights(a)
     ops = Operators(a, pairs, shared_weights)

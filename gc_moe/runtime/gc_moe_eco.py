@@ -206,7 +206,7 @@ def _runtime_locked(function):
 
 class _ChildGraph:
     def __init__(self, owner: 'GreenContextPair', binaries: Sequence[RoleBinary],
-                 arguments: Sequence[_KernelArgs], *, instantiate: bool = True):
+                 arguments: Sequence[_KernelArgs]):
         roles = [x.role for x in binaries]
         if roles not in ([1, 2, 3], [1, 2, 3, 4]):
             raise ValueError('expected dispatch, compute, finalize and optional ECO plan cubins')
@@ -271,12 +271,10 @@ class _ChildGraph:
                     _ok(cu.cuGraphKernelNodeSetAttribute(
                         node, cu.CUkernelNodeAttrID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, attr))
                 nodes.append(node)
-            if instantiate:
-                self.instantiate()
-        except Exception:
+        except BaseException:
             try:
                 self.close()
-            except Exception:
+            except BaseException:
                 owner._failed_children.append(self)
                 owner._state = 'failed'
                 _pin_failed_pair(owner)
@@ -418,25 +416,40 @@ class GreenContextPair:
         else:
             common = _KernelArgs(arguments)
             args = (common,) * len(binaries)
-        if cache is not None:
-            cache.contexts.add(self)
         capturing = capture_status == cu.CUstreamCaptureStatus.CU_STREAM_CAPTURE_STATUS_ACTIVE
         key = _child_key(binaries, args)
-        graphs = self.graphs.setdefault(cache, {})
+        graphs = self.graphs.get(cache)
+        new_bucket = graphs is None
+        if new_bucket:
+            graphs = {}
         graph = graphs.get(key)
-        if graph is None:
+        cache_miss = graph is None
+        if cache_miss:
             graph = _ChildGraph(self, binaries, args)
-            try:
+        try:
+            if not capturing:
+                graph.instantiate()
+            if cache_miss:
                 graphs[key] = graph
-            except Exception:
-                try:
-                    graph.close()
-                except Exception:
+                if new_bucket:
+                    self.graphs[cache] = graphs
+                    if cache is not None:
+                        cache.contexts.add(self)
+        except BaseException:
+            try:
+                graph.close()
+            except BaseException:
+                if cache_miss:
                     self._failed_children.append(graph)
-                    self._state = 'failed'
-                    _pin_failed_pair(self)
-                    raise
+                self._state = 'failed'
+                _pin_failed_pair(self)
                 raise
+            graphs.pop(key, None)
+            if not graphs:
+                self.graphs.pop(cache, None)
+                if cache is not None:
+                    cache.contexts.discard(self)
+            raise
         if capturing:
             params = cu.CUgraphNodeParams()
             params.type = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH
@@ -446,7 +459,6 @@ class GreenContextPair:
                 stream, [child], None, 1,
                 cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES))
         else:
-            graph.instantiate()
             _ok(cu.cuGraphLaunch(graph.executable, stream))
 
     @_runtime_locked
@@ -458,8 +470,14 @@ class GreenContextPair:
         graphs = self.graphs.get(cache)
         if graphs is not None:
             for key, graph in tuple(graphs.items()):
-                graph.close()
-                del graphs[key]
+                try:
+                    graph.close()
+                    del graphs[key]
+                except BaseException:
+                    # The child may already be partially destroyed.
+                    self._state = 'failed'
+                    _pin_failed_pair(self)
+                    raise
             del self.graphs[cache]
 
     @_runtime_locked

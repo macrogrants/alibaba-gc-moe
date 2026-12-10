@@ -211,8 +211,9 @@ def fp8_fp4_gc_moe_eco(y: torch.Tensor,
     With online ECO (`eco_meta`), all ranks must supply cluster-uniform values for nonzero
     `block_m`, `eco_min_block_m`, `GC_MOE_BLOCK_M`, `GC_MOE_ECO_MIN_BLOCK_M`, and
     `GC_MOE_ECO_BLOCK_M_TABLE` (`y.shape[0]` and `routed_tokens_hint` may vary per rank).
-    Treat `eco_meta` as immutable across launches; rebuild via `build_eco_meta` and call
-    `sym_buffer.release_cached_launches()` after changing placements.
+    Treat `eco_meta` as immutable across launches. Retire the old outer graphs,
+    call `sym_buffer.release_cached_launches()`, then rebuild placement metadata with
+    `build_eco_meta`.
     """
     eff_logical = eco_logical_experts
     if eco_meta is not None and not eff_logical and not block_m and isinstance(eco_meta, torch.Tensor):

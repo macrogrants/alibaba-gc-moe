@@ -29,8 +29,8 @@ class NVFP4GCSymmBuffer:
     The routed staging views can have strides between rows.
     Each token routes to distinct experts. A negative route ID skips that slot.
     Stage K32 shared activation scales using the local shared GEMM M tile.
-    Serialize calls and keep captured addresses alive through completion of
-    all graphs using this workspace.
+    Serialize calls. Finish eager work on every rank and retire outer CUDA
+    graphs using this workspace before destroying it.
     """
 
     _views = ('x', 'x_sf', 'x_gsf', 'topk_idx', 'topk_weights',
@@ -91,26 +91,9 @@ class NVFP4GCSymmBuffer:
                 view = raw.as_strided(spec.shape, spec.stride) if spec.stride else raw.view(spec.shape)
             setattr(self, name, view)
 
-    def release_cached_weights(self):
-        """Drop cached weight bindings while retaining the symmetric allocation.
-
-        Serialize with launches and retire every caller-owned graph using this
-        workspace first. This waits for outstanding work on the workspace device.
-        """
-        if self.buffer is None:
-            return
-        from ..runtime.nvfp4_gc_moe import release_workspace_graphs
-
-        with torch.cuda.device(self.buffer.device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError('release NVFP4 weight bindings outside CUDA Graph capture')
-            torch.cuda.synchronize(self.buffer.device)
-            release_workspace_graphs(self.buffer.data_ptr())
-            self._prepared.clear()
-
     def destroy(self):
-        """Release staging and prepared maps after retiring the caller's graphs."""
-        self.release_cached_weights()
+        """Drop staging views and prepared weights after the workspace retires."""
+        self._prepared.clear()
         for name in self._views:
             setattr(self, name, None)
         self.peer_addresses = self.handle = self.buffer = self.group = None

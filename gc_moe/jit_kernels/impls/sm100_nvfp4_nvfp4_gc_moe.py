@@ -201,7 +201,7 @@ def _compiler_identity(target: str) -> CompilerIdentity:
 class _Prepared:
     maps: bytes
     binaries: tuple[RoleBinary, ...]
-    # The workspace retains these weights until release_cached_weights() retires the bindings.
+    # The prepared entry keeps these weights alive so the addresses its TensorMaps embed stay valid.
     keepalive: tuple = ()
     dense_maps: bytes = b''
 

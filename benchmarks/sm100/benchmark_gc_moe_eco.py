@@ -773,6 +773,8 @@ def _run_trace_modes(args, device: torch.device, rank: int, R: int, *,
             push_bytes_per_rank=int(push_bytes_per_rank),
             load_metrics=agg_load, per_call=per_call,
         )
+        if not is_mega:
+            buf.release_cached_launches()
         try:
             buf.destroy()
         except Exception as exc:

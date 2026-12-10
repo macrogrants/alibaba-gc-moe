@@ -280,11 +280,12 @@ to `min(capacity, 128)`), or pass explicit cluster-uniform overrides: nonzero
 per-call Role-3 combine copy masks instead of reading static L2 copy masks.
 Warm up before CUDA Graph capture. When the placement changes, retire graphs
 captured with the old placement and call `sym_buffer.release_cached_launches()`
-on each workspace wrapper that used it. This waits for in-flight work and
-releases the wrapper's prepared weights, metadata and child graphs. Repack
-weights for the new slot order, rebuild a fresh `eco_meta` tensor, then warm
-up and recapture. `sym_buffer.destroy()` also releases the cached launches after
-its graphs have been retired.
+on each wrapper that used it. This waits for in-flight work and releases the
+wrapper's prepared weights, metadata and child graphs. Repack weights for the
+new slot order, build a fresh `eco_meta` tensor, then warm up and recapture.
+At final teardown, wait for all ranks to finish and retire the outer graphs
+before calling `destroy()`. Call `release_cached_launches()` to release the
+cache before or after detaching the workspace.
 
 For fused shared experts, allocate with `num_shared_experts` and pass the
 separately packed `shared_l1_weights` and `shared_l2_weights`. Stage

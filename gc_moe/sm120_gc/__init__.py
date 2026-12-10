@@ -13,7 +13,11 @@ from ..layout.sm120_gc_moe import SM120GCBufferLayout, align
 
 
 class SM120GCSymmBuffer:
-    """Own symmetric SM120 workspace. Serialize calls and retire graphs before destroy."""
+    """Own symmetric SM120 workspace.
+
+    Serialize calls. Finish work on every rank and retire outer graphs before
+    destroying the workspace.
+    """
     def __init__(self, group, num_experts, num_max_tokens_per_rank, num_topk,
                  hidden, intermediate_hidden, activation='swiglu', num_shared_experts=0):
         ranks = group.size()
@@ -59,6 +63,7 @@ class SM120GCSymmBuffer:
                 or any(ptr <= 0 or ptr % 16 for ptr in self.peer_addresses)
                 or self.peer_addresses[self.rank_idx] != self.buffer.data_ptr()):
             raise RuntimeError('symmetric rendezvous returned invalid peer addresses')
+        self._tma_maps = {}
         self.buffer.zero_()
         if self.layout.gin_devcomm_bytes:
             self.gin.write_handles(self.buffer)
@@ -79,9 +84,8 @@ class SM120GCSymmBuffer:
         torch.cuda.synchronize()
 
     def destroy(self):
-        if self.buffer is not None:
-            from ..jit_kernels.impls.sm120_fp8_fp4_gc_moe import release_workspace
-            release_workspace(self)
+        """Drop workspace resources after all ranks have finished using them."""
+        self._tma_maps.clear()
         for name in self.layout.views:
             setattr(self, name, None)
         self.shared_l1_acts = self.shared_l1_acts_sf = None

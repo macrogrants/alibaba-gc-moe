@@ -187,6 +187,7 @@ def _run(args, device, host_group, rank, ranks, shared, log):
             })
     finally:
         del graph
+        eco.release_cached_launches()
         eco.destroy()
         plain.destroy()
 

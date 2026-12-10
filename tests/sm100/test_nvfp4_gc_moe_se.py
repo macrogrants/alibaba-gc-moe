@@ -17,12 +17,11 @@ from gc_moe.runtime import nvfp4_gc_moe as runtime
 
 
 def check_shared_intermediate_128(device):
-    """Check 4D routed W2, shared scale layouts and captured weight lifetimes."""
+    """Check 4D routed W2, shared scale layouts and prepared weight lifetimes across replay."""
     h, i, tokens = 256, 128, 3
     world = dist.get_world_size()
     buf = gc_moe.get_symm_buffer_for_gc_moe_nvfp4(dist.group.WORLD, world, tokens, 1, h, i, 1)
     owner = runtime.get_context(num_ranks=world)
-    address = buf.buffer.data_ptr()
     try:
         def routed(rows, k, gsf_shape):
             return (torch.zeros(1, rows, k // 2, dtype=torch.int8, device=device),
@@ -65,6 +64,7 @@ def check_shared_intermediate_128(device):
             intermediate_hidden=buf.intermediate_hidden, num_shared_experts=buf.num_shared_experts)
         _stage_shared(buf, x.expand(tokens, h).to(torch.float8_e4m3fn),
                       torch.full((tokens, h // 128), 0x7f7f7f7f, device=device, dtype=torch.int32), shared_m)
+        scale_refs = []
         for recipe in ((1, 1, 32), (1, 128, 128)):
             if recipe[2] == 128:
                 producer = torch.cuda.Stream(device=device)
@@ -99,51 +99,45 @@ def check_shared_intermediate_128(device):
                 assert shared_w[1][1].numel() == 2
             expected = (32 * x * (1 + 0.5 * x) * down).to(torch.bfloat16)
 
-            def launch(y, weights=routed_w):
+            weights = ((*routed_w[0][:2], routed_w[0][2].clone()), routed_w[1])
+            scale_refs.append(ref(weights[0][2]))
+
+            def launch(y):
                 gc_moe.nvfp4_nvfp4_gc_moe(y, *weights, buf, *shared_w,
                                           activation='swiglu_oai', shared_recipe=recipe)
 
-            outputs = [torch.empty_like(expected) for _ in range(4)]
+            eager_output = torch.empty_like(expected)
+            graph_output = torch.empty_like(expected)
             if recipe[2] == 32:
                 with patch.object(owner, 'launch', wraps=owner.launch) as run:
-                    launch(outputs[0][:0])
+                    launch(eager_output[:0])
                 binaries, _ = run.call_args.args
                 assert [binary.role for binary in binaries] == [1, 2, 3]
-            with patch.object(runtime, '_MAX_CACHED_GRAPHS', 2):
-                launch(outputs[0])
-                with patch.object(jit, '_compiler_identity', side_effect=AssertionError('unexpected warm JIT lookup')):
-                    graph = capture(lambda: launch(outputs[0]))
-                    for y in outputs[1:]:
-                        launch(y)
-                    assert sum(key[0] == address for key in owner.graphs) <= 2
-                    outputs[0].zero_()
-                    graph.replay()
-                    for y in outputs:
-                        torch.testing.assert_close(y, expected, rtol=0, atol=0)
-                    buf.topk_idx[:tokens].fill_(peer)
-                    fused_expected = (expected.float() + routed_expected).to(torch.bfloat16)
-                    launch(outputs[1])
-                    graph.replay()
-                    torch.testing.assert_close(outputs[1], fused_expected, rtol=0, atol=0)
-                    torch.testing.assert_close(outputs[0], fused_expected, rtol=0, atol=0)
-                    buf.topk_idx[:tokens].fill_(-1)
-                    del graph
-
-            old_scales = []
-            for _ in range(3):
-                gsf = routed_w[0][2].clone()
-                launch(outputs[0], ((*routed_w[0][:2], gsf), routed_w[1]))
-                old_scales.append(ref(gsf))
-            del gsf
-            buf.release_cached_weights()
-            assert all(scale() is None for scale in old_scales)
-            assert buf.buffer.data_ptr() == address and all(key[0] != address for key in owner.graphs)
-            launch(outputs[0])
-            torch.testing.assert_close(outputs[0], expected, rtol=0, atol=0)
+            launch(eager_output)
+            with patch.object(jit, '_compiler_identity', side_effect=AssertionError('unexpected warm JIT lookup')):
+                # A fresh output address misses the child cache with the JIT prepared.
+                graph_count = len(owner.graphs)
+                graph = capture(lambda: launch(graph_output))
+                assert len(owner.graphs) == graph_count + 1
+                graph_output.zero_()
+                graph.replay()
+                torch.testing.assert_close(eager_output, expected, rtol=0, atol=0)
+                torch.testing.assert_close(graph_output, expected, rtol=0, atol=0)
+                buf.topk_idx[:tokens].fill_(peer)
+                fused_expected = (expected.float() + routed_expected).to(torch.bfloat16)
+                launch(eager_output)
+                del weights
+                assert scale_refs[-1]() is not None
+                graph_output.fill_(float('nan'))
+                graph.replay()
+                torch.testing.assert_close(eager_output, fused_expected, rtol=0, atol=0)
+                torch.testing.assert_close(graph_output, fused_expected, rtol=0, atol=0)
+                buf.topk_idx[:tokens].fill_(-1)
+                del graph
     finally:
         torch.cuda.synchronize(device)
         buf.destroy()
-    assert all(key[0] != address for key in owner.graphs)
+    assert all(scale() is None for scale in scale_refs)
 
 
 if __name__ == '__main__':
